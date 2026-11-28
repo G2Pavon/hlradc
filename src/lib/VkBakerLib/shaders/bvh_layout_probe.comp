@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Copies the first node and triangle of the uploaded BVH buffers into a plain
+// uint buffer, bit for bit. Its job is to prove the CPU and GPU agree on the
+// std430 layout: both the compiled SPIR-V decorations (checked by unit tests)
+// and, once a device is available, the values it reads back.
+
+#include "bvh_types.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuBvhNode nodes[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Probe {
+    uint words[];
+};
+
+void main() {
+    // Words 0..7: node 0 as 8 raw 32-bit words.
+    GpuBvhNode n = nodes[0];
+    words[0] = floatBitsToUint(n.bbox_min.x);
+    words[1] = floatBitsToUint(n.bbox_min.y);
+    words[2] = floatBitsToUint(n.bbox_min.z);
+    words[3] = n.left_child_or_first_tri;
+    words[4] = floatBitsToUint(n.bbox_max.x);
+    words[5] = floatBitsToUint(n.bbox_max.y);
+    words[6] = floatBitsToUint(n.bbox_max.z);
+    words[7] = n.tri_count;
+
+    // Words 8..19: triangle 0 as 12 raw 32-bit words.
+    GpuTriangle t = triangles[0];
+    words[8]  = floatBitsToUint(t.v0.x);
+    words[9]  = floatBitsToUint(t.v0.y);
+    words[10] = floatBitsToUint(t.v0.z);
+    words[11] = t.source_index;
+    words[12] = floatBitsToUint(t.v1.x);
+    words[13] = floatBitsToUint(t.v1.y);
+    words[14] = floatBitsToUint(t.v1.z);
+    words[15] = t.pad0;
+    words[16] = floatBitsToUint(t.v2.x);
+    words[17] = floatBitsToUint(t.v2.y);
+    words[18] = floatBitsToUint(t.v2.z);
+    words[19] = t.pad1;
+
+    // Words 20, 21: element counts as the shader derives them from buffer size / stride.
+    words[20] = uint(nodes.length());
+    words[21] = uint(triangles.length());
+}

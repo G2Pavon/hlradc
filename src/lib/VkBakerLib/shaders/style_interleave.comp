@@ -1,0 +1,30 @@
+#version 450
+
+// Interleaves one style's per-luxel vec4 values into a batch buffer: dst[luxel * styles + style] =
+// src[luxel] (milestone 13: the cascade gather of several lightstyles reads their E_src interleaved).
+// Bindings (std430): 0 src (vec4 per luxel), 1 dst (vec4 per luxel and style).
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src {
+    vec4 src[];
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Dst {
+    vec4 dst[];
+};
+
+layout(push_constant) uniform Params {
+    uint luxel_offset;  // first luxel of this dispatch
+    uint luxel_count;   // luxels in this dispatch
+    uint styles;        // lightstyles in the batch
+    uint style;         // this style's slot
+} params;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.luxel_count) {
+        return;
+    }
+    uint luxel = params.luxel_offset + gid;
+    dst[luxel * params.styles + params.style] = src[luxel];
+}

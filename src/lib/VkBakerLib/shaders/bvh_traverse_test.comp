@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// GPU port of the CPU reference traversal (the algorithm lives in include/bvh_traversal.glsl).
+//
+// One invocation per ray. Specialization constant TRAVERSAL_MODE picks the query:
+//   0  closest hit (the nearest triangle with t in [t_min, t_max])
+//   1  any hit     (stop at the first hit: shadow / occlusion rays)
+//
+// Bindings: 0 nodes, 1 triangles, 2 rays, 3 hits (std430). An empty BVH is uploaded as one
+// dummy element, so the node count comes from the push constants, never from length().
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint TRAVERSAL_MODE = 0u;
+const uint MODE_NEAREST = 0u;
+const uint MODE_OCCLUSION = 1u;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Rays {
+    GpuRay rays[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer Hits {
+    GpuHit hits[];
+};
+
+layout(push_constant) uniform Params {
+    uint ray_offset;      // first ray of this dispatch
+    uint ray_count;       // rays in this dispatch
+    uint node_count;      // real nodes in the BVH (0 for an empty BVH)
+    uint triangle_count;  // real triangles in the BVH
+} params;
+
+#include "bvh_traversal.glsl"
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.ray_count) {
+        return;
+    }
+    uint ray_index = params.ray_offset + gid;
+    GpuRay ray = rays[ray_index];
+
+    GpuHit result = make_miss();
+    if (params.node_count != 0u) {
+        result = bvh_trace(ray, TRAVERSAL_MODE == MODE_OCCLUSION, 0.0);
+    }
+    hits[ray_index] = result;
+}

@@ -1,0 +1,103 @@
+# Builds hlradc for Linux and Windows and uploads each platform's executable, unzipped, as a workflow artifact.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # LunarG Vulkan SDK for the Windows build (headers, vulkan-1.lib, glslangValidator).
+  VULKAN_SDK_VERSION: 1.4.341.0
+
+jobs:
+  linux:
+    name: Linux x64 (GCC 14)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-14 libvulkan-dev glslang-tools
+
+      # libstdc++ and libgcc linked statically: the binary then needs only glibc 2.39+ and the system's Vulkan loader.
+      - name: Configure
+        env:
+          CXX: g++-14
+        run: cmake --preset release -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Smoke test
+        run: ./build-release/src/app/hlradc --version
+
+      # The executable alone, not zipped (archive: false; the artifact takes the file's name). A download does not keep
+      # the executable bit: chmod +x hlradc after downloading.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build-release/src/app/hlradc
+          archive: false
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Vulkan SDK
+        id: vulkan-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\${{ env.VULKAN_SDK_VERSION }}
+          key: vulkan-sdk-windows-${{ env.VULKAN_SDK_VERSION }}
+
+      - name: Install Vulkan SDK
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $version = $env:VULKAN_SDK_VERSION
+          $installer = "$env:RUNNER_TEMP\vulkansdk.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          $p = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
+            "--root", "C:\VulkanSDK\$version", "--accept-licenses", "--default-answer", "--confirm-command", "install")
+          if ($p.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($p.ExitCode)" }
+
+      - name: Use Vulkan SDK
+        shell: pwsh
+        run: |
+          $sdk = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
+          if (-not (Test-Path "$sdk\Bin\glslangValidator.exe")) { throw "glslangValidator.exe not found in $sdk\Bin" }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # The static C runtime (/MT): the executable runs without the Visual C++ redistributable.
+      - name: Configure
+        run: cmake --preset win-msvc-release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+
+      - name: Build
+        run: cmake --build --preset win-msvc-release
+
+      # The executable alone, not zipped (archive: false; the artifact takes the file's name).
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build-release/src/app/hlradc.exe
+          archive: false
+          if-no-files-found: error

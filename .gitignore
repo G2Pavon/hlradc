@@ -1,0 +1,15 @@
+# Build trees (the presets' binary directories and any other)
+build/
+build-*/
+out/
+
+# Local CMake presets and IDE / tooling state
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+.vs/
+.vscode/
+.idea/
+
+# hlradc's default output beside its input (map_lit.bsp)
+*_lit.bsp

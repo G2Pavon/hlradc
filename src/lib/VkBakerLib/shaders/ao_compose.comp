@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Optional baked ambient occlusion (milestone 30, cascade/AoTwins.h compose_with_ao): the final composition
+//     out[luxel] = (direct[luxel] + indirect[probe_of_sample[luxel]] * f) + ambient * v,   (f, v) = factors[luxel].xy
+// compose.comp's sums with the factor on the indirect light (f = 1 - s (1 - V)) and on the ambient floor
+// (v = V), per sample. Only the final composition of a bake with -ao uses it: every bounce source, and
+// every bake without -ao, is compose.comp's.
+//
+// Bindings (std430): 0 direct (vec4 per luxel), 1 indirect (vec4 per cell), 2 cell of each luxel (uint),
+// 3 output (vec4 per luxel), 4 factors (vec4 per luxel). Push constants: compose's.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Direct {
+    vec4 direct[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Indirect {
+    vec4 indirect[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer ProbeOfSample {
+    uint probe_of_sample[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer Composed {
+    vec4 composed[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer Factors {
+    vec4 factors[];
+};
+
+layout(push_constant) uniform Params {
+    uint luxel_offset;
+    uint luxel_count;
+    uint cell_count;
+    uint styles_and_style;
+    vec4 ambient;
+} params;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.luxel_count) {
+        return;
+    }
+    uint luxel = params.luxel_offset + gid;
+    uint cell = probe_of_sample[luxel];
+    uint styles = max(params.styles_and_style & 0xFFFFu, 1u);
+    uint style = params.styles_and_style >> 16u;
+    vec4 f = factors[luxel];
+    vec3 bounced = cell < params.cell_count ? indirect[cell * styles + style].xyz : vec3(0.0);
+    precise vec3 occluded = bounced * f.x;
+    precise vec3 total = direct[luxel * styles + style].xyz + occluded;
+    precise vec3 floor_term = params.ambient.xyz * f.y;
+    precise vec3 result = total + floor_term;
+    composed[luxel] = vec4(result, 0.0);
+}

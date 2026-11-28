@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Dense gather (test / study only): the one-bounce irradiance of selected luxels by
+// brute force, without cascades -- full-length rays through the cells of a stratified hemisphere
+// (cascade::stratified_hemisphere, uploaded), each weighted by its projected solid angle, hits
+// shaded exactly like the cascades (include/hit_shading.glsl). The GPU twin of
+// cascade::dense_gather, used as map-scale ground truth for the accuracy study.
+//
+// One invocation per (sample, elevation row): it sums its row's phi_bins rays in order and writes
+// rows[sample * z_bins + row]; the host adds the rows of a sample in order (in double).
+//
+// Bindings (std430): 0 BVH nodes, 1 BVH triangles, 2 occluder faces, 3 faces, 4 source
+// irradiance (vec4 per luxel), 5 charts, 6 samples, 7 directions (row-major, z outer), 8 rows,
+// 9 shading normals (vec4 per sample, world space; zero = flat).
+//
+// A sample with a shading normal n (a Phong-smoothed surface, scene/builder/ShadingNormals.h) weights
+// each cell by max(0, n . w) instead of the geometric cosine (the cell's projected solid angle times
+// max(0, n . w) / cos): the receiver cosine of the smooth surface, directions still in the geometric
+// hemisphere, as the cascades' level-0 Phong weights. A flat sample takes exactly the flat path.
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+#include "scene_types.glsl"
+#include "cascade_types.glsl"
+#include "cascade_constants.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer OccluderFace {
+    uint occluder_face[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer Faces {
+    GpuFace faces[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer Source {
+    vec4 source[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer Charts {
+    GpuChart charts[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer Samples {
+    GpuDenseSample samples[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer Directions {
+    GpuDirection directions[];
+};
+layout(std430, set = 0, binding = 8) writeonly buffer Rows {
+    vec4 rows[];
+};
+layout(std430, set = 0, binding = 9) readonly buffer ShadingNormals {
+    vec4 shading_normals[];
+};
+
+layout(push_constant) uniform Params {
+    uint sample_first;         // first sample of this dispatch
+    uint sample_count;         // samples in this dispatch
+    uint phi_bins;             // azimuth cells per row
+    uint z_bins;               // rows
+    uint node_count;           // real BVH nodes (0: nothing to hit)
+    uint face_count;        // real faces
+    uint occluder_face_count;  // real occluder-face entries
+    uint luxel_count;          // real source-irradiance entries
+    vec4 sky_radiance;         // rgb: radiance of escaping rays
+} params;
+
+#include "bvh_traversal.glsl"
+#include "hit_shading.glsl"
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.sample_count * params.z_bins) {
+        return;
+    }
+    uint sample_index = params.sample_first + gid / params.z_bins;
+    uint row = gid % params.z_bins;
+    GpuDenseSample s = samples[sample_index];
+    GpuChart chart = charts[s.chart];
+    vec3 shading = shading_normals[sample_index].xyz;
+    bool shaded = dot(shading, shading) > 0.0;
+
+    precise vec3 sum = vec3(0.0);
+    for (uint a = 0u; a < params.phi_bins; ++a) {
+        GpuDirection d = directions[row * params.phi_bins + a];
+        vec3 dir = chart_to_world(chart, d.direction);
+        GpuHit hit = cascade_nearest_hit(s.origin, dir, FRONT_ONLY_ZONE, CASCADE_INFINITY);
+        vec3 radiance = params.sky_radiance.xyz;
+        if (hit.hit_flag != 0u) {
+            precise vec3 point = s.origin + dir * hit.t;
+            radiance = hit_radiance(hit.source_index, point, dir);
+        }
+        if (shaded) {
+            precise vec3 term = radiance * (d.weight * max(0.0, dot(shading, dir)) / d.direction.z);
+            sum = sum + term;
+        } else {
+            precise vec3 term = radiance * d.weight;
+            sum = sum + term;
+        }
+    }
+    rows[sample_index * params.z_bins + row] = vec4(sum, 0.0);
+}

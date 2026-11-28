@@ -1,0 +1,81 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Optional baked ambient occlusion, the dirt tier (milestone 31, cascade/AoTwins.h ao_dirt_point_sums):
+// ericw-tools' dirtmapping. Per point, its rays tangent * d.x + bitangent * d.y + normal * d.z for the directions
+// table's d (cascade::ao_dirt_directions, the frame made on the host and NOT turned: no trigonometry or division
+// here), counted when they leave the face's front (dot with the face normal > 0), each a nearest-hit test from the
+// point's trace origin to the AO distance D with the world front-only zone. A ray adds its hit distance (D on a miss)
+// clamped to D in fixed point, uint(min(t, D) * 16 + 0.5) (cascade::ao_dirt_quantum): integer sums,
+// so the result does not depend on how the work is split.
+//
+// One invocation per (point, ray): a point's rays in consecutive lanes, atomic adds into counts the host zeroed.
+//
+// Bindings (ao_gather.comp's): 0 BVH nodes, 1 BVH triangles, 2 points (baker::GpuAoPoint), 3 directions (vec4,
+// local, z up), 4 distance sums (uint: per point the sum of the quanta, then the rays counted). Counts from the push
+// constants (baker::AoGatherPushConstants).
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+
+layout(local_size_x = 64) in;
+
+#include "ao_types.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Points {
+    GpuAoPoint points[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer Directions {
+    vec4 dirs[];
+};
+layout(std430, set = 0, binding = 4) buffer DistanceSums {
+    uint distance_sums[];
+};
+
+layout(push_constant) uniform Params {
+    uint point_offset;  // first point of this dispatch
+    uint point_count;   // points in this dispatch
+    uint rays;          // rays per point
+    uint node_count;    // real BVH nodes (0: nothing to hit)
+} params;
+
+#include "bvh_traversal.glsl"
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.point_count * params.rays) {
+        return;
+    }
+    uint point = params.point_offset + gid / params.rays;
+    GpuAoPoint p = points[point];
+    vec4 d = dirs[gid % params.rays];
+    precise vec3 w = p.tangent.xyz * d.x + p.bitangent.xyz * d.y + p.normal.xyz * d.z;
+    precise float facing = w.x * p.tangent.w + w.y * p.bitangent.w + w.z * p.normal.w;
+    if (facing <= 0.0) {
+        return;  // below the face: not counted
+    }
+    atomicAdd(distance_sums[2u * point + 1u], 1u);
+    float ao_distance = p.origin.w;
+    float t = ao_distance;
+    if (params.node_count != 0u) {
+        GpuRay ray;
+        ray.origin = p.origin.xyz;
+        ray.t_min = 0.0;
+        ray.direction = w;
+        ray.t_max = ao_distance;
+        GpuHit hit = bvh_trace(ray, false, FRONT_ONLY_ZONE);
+        if (hit.hit_flag != 0u) {
+            t = hit.t;
+        }
+    }
+    precise float clamped = min(t, ao_distance);
+    precise float scaled = clamped * 16.0;
+    precise float rounded = scaled + 0.5;
+    atomicAdd(distance_sums[2u * point], uint(rounded));
+}

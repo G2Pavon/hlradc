@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Shared edge cells (M10 seams step B, scene/EdgeConsensus.h): copies of one chart cell along an
+// edge shared by coplanar faces end with one value. A line-by-line port of
+// scene::apply_edge_consensus; specialization constant 0 selects the pass:
+//  0 (Samples, before dilation): in groups with valid copies, every valid copy takes their mean;
+//  1 (Reconstructed, after dilation): groups with valid copies give the first valid copy's value to
+//    their open invalid copies (not to closed ones, EDGE_COPY_CLOSED); groups without valid copies
+//    give the mean of all copies to all of them.
+//
+// One invocation per group: groups are disjoint, so the result does not depend on scheduling.
+// Bindings (std430): 0 uint offsets[] (group_count + 1), 1 uint members[] (luxel | EDGE_COPY_CLOSED),
+// 2 GpuLuxel[] (flags), 3 vec4 values[] (read-write). Counts come from the push constants.
+
+#include "scene_types.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint CONSENSUS_PASS = 0u;
+
+const uint EDGE_COPY_CLOSED = 0x80000000u;
+
+layout(std430, set = 0, binding = 0) readonly buffer Offsets {
+    uint offsets[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Members {
+    uint members[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Luxels {
+    GpuLuxel luxels[];
+};
+layout(std430, set = 0, binding = 3) buffer Values {
+    vec4 values[];
+};
+
+layout(push_constant) uniform Params {
+    uint group_count;
+    uint member_count;
+    uint value_count;   // values and luxels entries
+    uint reserved;
+} params;
+
+bool is_sampled(uint i) {
+    return luxel_is_sampled(luxels[i].flags);
+}
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= params.group_count) {
+        return;
+    }
+    uint first = offsets[g];
+    uint last = offsets[g + 1u];
+    if (first > last || last > params.member_count) {
+        return;
+    }
+    for (uint k = first; k < last; ++k) {
+        if ((members[k] & ~EDGE_COPY_CLOSED) >= params.value_count) {
+            return;
+        }
+    }
+
+    precise vec3 sum = vec3(0.0);
+    uint valid = 0u;
+    uint first_valid = 0u;
+    for (uint k = first; k < last; ++k) {
+        uint i = members[k] & ~EDGE_COPY_CLOSED;
+        if (!is_sampled(i)) {
+            continue;
+        }
+        if (valid == 0u) {
+            first_valid = i;
+        }
+        ++valid;
+        sum = sum + values[i].xyz;
+    }
+    if (CONSENSUS_PASS == 0u) {
+        if (valid == 0u) {
+            return;
+        }
+        vec3 mean = sum / float(valid);
+        for (uint k = first; k < last; ++k) {
+            uint i = members[k] & ~EDGE_COPY_CLOSED;
+            if (is_sampled(i)) {
+                values[i] = vec4(mean, 0.0);
+            }
+        }
+        return;
+    }
+    if (valid > 0u) {
+        vec4 v = vec4(values[first_valid].xyz, 0.0);
+        for (uint k = first; k < last; ++k) {
+            uint i = members[k] & ~EDGE_COPY_CLOSED;
+            if (!is_sampled(i) && (members[k] & EDGE_COPY_CLOSED) == 0u) {
+                values[i] = v;
+            }
+        }
+        return;
+    }
+    precise vec3 all = vec3(0.0);
+    for (uint k = first; k < last; ++k) {
+        all = all + values[members[k] & ~EDGE_COPY_CLOSED].xyz;
+    }
+    vec3 mean = all / float(last - first);
+    for (uint k = first; k < last; ++k) {
+        values[members[k] & ~EDGE_COPY_CLOSED] = vec4(mean, 0.0);
+    }
+}

@@ -1,0 +1,460 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Surface radiance cascades, one level per dispatch (milestone 7, section 8.1; the
+// tracing itself is in include/cascade_trace.glsl).
+//
+// Specialization constant CASCADE_MODE:
+//   0  INTERVALS: one invocation per (probe, bin, link) of params.level writes the raw interval
+//      (J, beta, first hit) to `intervals` -- the test / diagnostic mode that the parity tests compare
+//      ray by ray with cascade::trace_interval. Slots that are not traced (an absent link, or links
+//      1..3 on a chart's top level) are written as zeros with traced = 0.
+//   1  MERGE: one invocation per output value of params.level (cascade::merge_level): on levels
+//      >= 1 one pre-averaged parent bin -- its 4 child bins weighted by their cosine share, in
+//      child order -- and on level 0 one cell's irradiance -- its 16 bins weighted by their
+//      projected solid angle, in bin order. Each bin is sum_k w_k (J_k + beta_k * upper[q_k][b])
+//      over its links in order (J alone on the chart's top level). Reads the full merged output of
+//      level + 1 (`upper_merged`, bins_at(level) entries per level-(n + 1) probe), writes `merged`.
+//      Every output has exactly one writer and a fixed summation order: results are bitwise
+//      reproducible and independent of how the host splits dispatches or submissions.
+//
+// Bindings (std430): 0 BVH nodes, 1 BVH triangles, 2 occluder faces, 3 faces, 4 source irradiance
+// (vec4 per luxel), 5 charts, 6 probes (all levels), 7 bin centres, 8 sub-ray directions,
+// 9 intervals (INTERVALS output), 10 upper merged (MERGE input), 11 merged (MERGE output),
+// 12 records, 13 record offsets (the record cache, spec constants 1 and 3; see cascade_trace.glsl),
+// 14 level-0 weights (cascade::pack_level0_weights, MERGE on level 0), 15 read list and 16 read
+// mask (CASCADE_READ_OUTPUTS below). Empty arrays are uploaded as one dummy element: every count comes from the
+// push constants, never from length().
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+#include "scene_types.glsl"
+#include "cascade_types.glsl"
+#include "cascade_constants.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint CASCADE_MODE = 0u;
+const uint CASCADE_MODE_INTERVALS = 0u;
+const uint CASCADE_MODE_MERGE = 1u;
+//   2  RECORD_ONLY (milestone 20): one invocation per traced SEGMENT of the dispatch's probes writes
+//      that segment's record and nothing else. A wave is then 32 or 64 consecutive segments: a few
+//      neighbouring bins of one probe, rays that take nearly the same walk through the BVH, where a
+//      MERGE invocation walks its 12-128 segments one after another beside lanes on unrelated
+//      directions. The level's MERGE then runs in REPLAY mode, which reproduces a traced hit bit for
+//      bit: the first gather's result is unchanged. Push constants: probe_first / probe_count are the
+//      probes the dispatch's records belong to, output_probe_first the level-local index of its first
+//      record and luxel_count the number of records (this mode shades nothing).
+const uint CASCADE_MODE_RECORD_ONLY = 2u;
+
+// The record cache of MERGE mode (baker::RecordMode): 0 off, 1 record, 2 replay.
+layout(constant_id = 1) const uint RECORD_MODE = 0u;
+// Lightstyles sharing one MERGE gather (include/cascade_batch.glsl): 1 = the single-style path below, 2..8
+// = interleaved per-style source / upper_merged / merged buffers (element i of style st at
+// i * CASCADE_STYLES + st).
+layout(constant_id = 2) const uint CASCADE_STYLES = 1u;
+// The records' format (baker::kCascadeRecordPackConstantId, milestone 19): 0 one 32-bit word per
+// record, 1 four 24-bit records in three words (cascade_trace.glsl's load_hit_record / store_hit_record).
+layout(constant_id = 3) const uint CASCADE_RECORD_PACK = 0u;
+const uint RECORD_MODE_OFF = 0u;
+const uint RECORD_MODE_RECORD = 1u;
+const uint RECORD_MODE_REPLAY = 2u;
+// Unread upper outputs skipped (baker::kCascadeReadOutputsConstantId; speed plan S2). An upper output enters a
+// merge only as beyond * transmittance, and transmittance is 0 on a hit: an output no open segment of
+// a READ lower output reaches is neither recorded nor merged (it keeps a finite value, 0, and is only
+// ever multiplied by 0). 1: RECORD_ONLY sets the read-mask bit of the upper output behind every
+// missing segment (trace_record), and on levels >= 1 RECORD_ONLY and MERGE run over `read_list`.
+layout(constant_id = 4) const uint CASCADE_READ_OUTPUTS = 0u;
+// Shading records (baker::kCascadeShadingConstantId; milestone 25 C2, cascade/ShadingRecord.h): 1 = every hit is shaded
+// through a 32-bit record {luxel, two weights in 31 steps}; the record cache holds those records and a replay
+// gathers from one without rebuilding its ray. Requires CASCADE_RECORD_PACK = 0.
+layout(constant_id = 5) const uint CASCADE_SHADING = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer OccluderFace {
+    uint occluder_face[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer Faces {
+    GpuFace faces[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer Source {
+    vec4 source[];
+};
+layout(std430, set = 0, binding = 5) readonly buffer Charts {
+    GpuChart charts[];
+};
+layout(std430, set = 0, binding = 6) readonly buffer Probes {
+    GpuProbe probes[];
+};
+layout(std430, set = 0, binding = 7) readonly buffer Centers {
+    GpuDirection centers[];
+};
+layout(std430, set = 0, binding = 8) readonly buffer SubRays {
+    GpuDirection sub_rays[];
+};
+layout(std430, set = 0, binding = 9) writeonly buffer Intervals {
+    GpuTracedSegment intervals[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer UpperMerged {
+    vec4 upper_merged[];
+};
+layout(std430, set = 0, binding = 11) writeonly buffer Merged {
+    vec4 merged[];
+};
+
+layout(std430, set = 0, binding = 12) buffer SegmentRecords {
+    uint segment_records[];  // per traced segment of this level: its record (shading record, else BVH primitive, maybe packed), NO_HIT on a miss
+};
+layout(std430, set = 0, binding = 13) readonly buffer RecordOffsets {
+    uint record_offsets[];  // per probe (all levels): its first record within its level
+};
+
+// Per level-0 cell: NO_PROBE (a flat cell: the bins' projected solid angles, centers[b].weight) or
+// the index in this array of its 16 weights about its shading normal (float bits).
+layout(std430, set = 0, binding = 14) readonly buffer Level0Weights {
+    uint level0_weights[];
+};
+
+// CASCADE_READ_OUTPUTS, levels >= 1: the level-local outputs (probe * outputs + j) some lower merge reads, ascending.
+layout(std430, set = 0, binding = 15) readonly buffer ReadList {
+    uint read_list[];
+};
+// CASCADE_READ_OUTPUTS, RECORD_ONLY: bit q * bins + b is set when a missing segment of this level reaches output
+// (q, b) of level + 1 (zeroed by the host before the level's first record).
+layout(std430, set = 0, binding = 16) buffer ReadMask {
+    uint read_mask[];
+};
+// CASCADE_SHADING: per scene luxel, its face (bits 0-16) and its column and row in the face (bits 17-21, 22-26):
+// a record's cell without a division (baker::pack_record_luxels).
+layout(std430, set = 0, binding = 17) readonly buffer RecordLuxels {
+    uint record_luxels[];
+};
+
+layout(push_constant) uniform Params {
+    uint level;                // cascade level of this dispatch
+    uint probe_base;           // index in `probes` of the level's first probe
+    uint probe_first;          // first (level-local) probe of this dispatch
+    uint probe_count;          // probes in this dispatch
+    uint bins;                 // bins per probe on this level (16 * 4^level)
+    uint center_base;          // first bin centre of this level
+    uint parent_center_base;   // first bin centre of level - 1 (0 on level 0)
+    uint sub_base;             // first sub-ray direction of this level
+    uint rays_per_bin;         // m * m sub-rays per top-level bin
+    uint upper_base;           // index in `probes` of level + 1's first probe
+    uint node_count;           // real BVH nodes (0: nothing to hit)
+    uint face_count;        // real faces
+    uint occluder_face_count;  // real occluder-face entries
+    uint luxel_count;          // real source-irradiance entries
+    uint output_probe_first;   // level-local probe stored at intervals[0]
+    float inv_rays_per_bin;    // 1 / rays_per_bin, computed on the CPU
+    vec4 sky_radiance;         // rgb: radiance of rays that escape on a top level (style 0 of a batch)
+    vec4 sky_radiance_1;       // ... of styles 1..3 of a batch (CASCADE_STYLES >= 2; M14 phase 2)
+    vec4 sky_radiance_2;
+    vec4 sky_radiance_3;
+} params;
+
+#include "bvh_traversal.glsl"
+#include "cascade_trace.glsl"
+#include "cascade_batch.glsl"
+
+// I_n(p, b): the merged radiance of one bin of a probe (index into `probes`).
+vec3 bin_radiance(uint probe_index, GpuProbe probe, uint rec_offset, bool top, bool hybrid, uint links, uint bin) {
+    if (RECORD_MODE == RECORD_MODE_REPLAY && CASCADE_SHADING != 0u) {
+        if (top) {
+            uint copies = (probe.chart & (PROBE_TRACES_TO_INFINITY | PROBE_CORNER_HYBRID)) != 0u
+                              ? max(1u, (charts[probe_chart(probe)].jitter >> 16u) & 0xFFu)
+                              : 1u;
+            uint per_bin = params.rays_per_bin * copies;
+            uint record_base = rec_offset + bin * per_bin;
+            precise vec3 radiance = vec3(0.0);
+            for (uint t = 0u; t < per_bin; ++t) {
+                uint rec = segment_records[record_base + t];
+                if (rec != NO_HIT) {
+                    radiance = radiance + shade_record(rec);
+                } else {
+                    radiance = radiance + params.sky_radiance.xyz;
+                }
+            }
+            precise vec3 averaged = radiance * params.inv_rays_per_bin;
+            if (copies > 1u) {
+                precise vec3 scaled = averaged * inverse_power_of_two(copies);
+                averaged = scaled;
+            }
+            return averaged;
+        }
+        if (!hybrid) {
+            precise vec3 radiance = vec3(0.0);
+            uint record_base = rec_offset + bin * links;
+            uint rank = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint q = probe.upper[k];
+                if (q == NO_PROBE) {
+                    continue;
+                }
+                uint rec = segment_records[record_base + rank];
+                ++rank;
+                vec3 contrib = rec == NO_HIT ? upper_merged[q * params.bins + bin].xyz : shade_record(rec);
+                precise vec3 term = contrib * probe.upper_weight[k];
+                radiance = radiance + term;
+            }
+            return radiance;
+        }
+    }
+    if (top) {
+        return trace_interval(probe_index, bin, 0u).radiance;
+    }
+    // A hybrid corner probe's near field, once per bin (milestone 21).
+    vec3 near_j = vec3(0.0);
+    float near_beta = 0.0;
+    if (hybrid) {
+        corner_near_field(probe_index, bin, near_j, near_beta);
+    }
+    precise vec3 radiance = vec3(0.0);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint q = probe.upper[k];
+        if (q == NO_PROBE) {
+            continue;
+        }
+        GpuTracedSegment s = hybrid ? corner_hybrid_sample(probe_index, bin, k, near_j, near_beta) : trace_interval(probe_index, bin, k);
+        vec3 contrib = s.radiance;
+        if (s.transmittance != 0.0) {
+            vec3 beyond = upper_merged[q * params.bins + bin].xyz;
+            precise vec3 combined = s.radiance + beyond * s.transmittance;
+            contrib = combined;
+        }
+        precise vec3 term = contrib * probe.upper_weight[k];
+        radiance = radiance + term;
+    }
+    return radiance;
+}
+
+// The (level-local probe, output) of MERGE invocation `gid`, false when it has none: every output of
+// the dispatch's probes, or with CASCADE_READ_OUTPUTS on levels >= 1 the listed outputs [probe_first, + probe_count).
+bool merge_output(uint gid, uint outputs, out uint local, out uint j) {
+    if (CASCADE_READ_OUTPUTS != 0u && params.level > 0u) {
+        if (gid >= params.probe_count) {
+            return false;
+        }
+        uint o = read_list[params.probe_first + gid];
+        local = o / outputs;
+        j = o % outputs;
+        return true;
+    }
+    if (gid >= params.probe_count * outputs) {
+        return false;
+    }
+    local = params.probe_first + gid / outputs;
+    j = gid % outputs;
+    return true;
+}
+
+void run_merge() {
+    uint outputs = params.level == 0u ? 1u : params.bins / BRANCHING;
+    uint local;
+    uint j;
+    if (!merge_output(gl_GlobalInvocationID.x, outputs, local, j)) {
+        return;
+    }
+    uint probe_index = params.probe_base + local;
+    uint out_index = (local - params.output_probe_first) * outputs + j;
+    GpuProbe probe = probes[probe_index];
+    uint rec_offset = RECORD_MODE != RECORD_MODE_OFF ? record_offsets[probe_index] : 0u;
+    bool is_top_level = (params.level == charts[probe_chart(probe)].top_level);
+    bool top = is_top_level || (probe.chart & PROBE_TRACES_TO_INFINITY) != 0u;
+    bool hybrid = (probe.chart & PROBE_CORNER_HYBRID) != 0u && !is_top_level;
+    uint links = (probe.upper[0] != NO_PROBE ? 1u : 0u) + (probe.upper[1] != NO_PROBE ? 1u : 0u) +
+                 (probe.upper[2] != NO_PROBE ? 1u : 0u) + (probe.upper[3] != NO_PROBE ? 1u : 0u);
+
+    precise vec3 sum = vec3(0.0);
+    if (params.level == 0u) {
+        // Cosine integral: the level-0 weights are the bins' projected solid angles about the
+        // cell's shading normal (the chart normal for a flat cell).
+        uint first = level0_weights[local];
+        for (uint b = 0u; b < params.bins; ++b) {
+            float weight = first == FLAT_WEIGHTS ? centers[b].weight : uintBitsToFloat(level0_weights[first + b]);
+            precise vec3 term = bin_radiance(probe_index, probe, rec_offset, top, hybrid, links, b) * weight;
+            sum = sum + term;
+        }
+    } else {
+        for (uint c = 0u; c < BRANCHING; ++c) {
+            uint b = j * BRANCHING + c;
+            precise vec3 term = bin_radiance(probe_index, probe, rec_offset, top, hybrid, links, b) * centers[params.center_base + b].weight;
+            sum = sum + term;
+        }
+    }
+    merged[out_index] = vec4(sum, 0.0);
+}
+
+// run_merge for CASCADE_STYLES styles: the same sums per style in the same order; the merged output of
+// style st of value i is merged[i * CASCADE_STYLES + st].
+void run_merge_batch() {
+    uint outputs = params.level == 0u ? 1u : params.bins / BRANCHING;
+    uint local;
+    uint j;
+    if (!merge_output(gl_GlobalInvocationID.x, outputs, local, j)) {
+        return;
+    }
+    uint probe_index = params.probe_base + local;
+    uint out_index = (local - params.output_probe_first) * outputs + j;
+    GpuProbe probe = probes[probe_index];
+    uint rec_offset = RECORD_MODE != RECORD_MODE_OFF ? record_offsets[probe_index] : 0u;
+    bool is_top_level = (params.level == charts[probe_chart(probe)].top_level);
+    bool top = is_top_level || (probe.chart & PROBE_TRACES_TO_INFINITY) != 0u;
+    bool hybrid = (probe.chart & PROBE_CORNER_HYBRID) != 0u && !is_top_level;
+    uint links = (probe.upper[0] != NO_PROBE ? 1u : 0u) + (probe.upper[1] != NO_PROBE ? 1u : 0u) +
+                 (probe.upper[2] != NO_PROBE ? 1u : 0u) + (probe.upper[3] != NO_PROBE ? 1u : 0u);
+
+    precise vec3 sum[CASCADE_STYLES];
+    for (uint st = 0u; st < CASCADE_STYLES; ++st) {
+        sum[st] = vec3(0.0);
+    }
+    vec3 bin[CASCADE_STYLES];
+    if (params.level == 0u) {
+        uint first = level0_weights[local];
+        for (uint b = 0u; b < params.bins; ++b) {
+            float weight = first == FLAT_WEIGHTS ? centers[b].weight : uintBitsToFloat(level0_weights[first + b]);
+            bin_radiance_batch(probe_index, probe, rec_offset, top, hybrid, links, b, bin);
+            for (uint st = 0u; st < CASCADE_STYLES; ++st) {
+                precise vec3 term = bin[st] * weight;
+                sum[st] = sum[st] + term;
+            }
+        }
+    } else {
+        for (uint c = 0u; c < BRANCHING; ++c) {
+            uint b = j * BRANCHING + c;
+            bin_radiance_batch(probe_index, probe, rec_offset, top, hybrid, links, b, bin);
+            for (uint st = 0u; st < CASCADE_STYLES; ++st) {
+                precise vec3 term = bin[st] * centers[params.center_base + b].weight;
+                sum[st] = sum[st] + term;
+            }
+        }
+    }
+    for (uint st = 0u; st < CASCADE_STYLES; ++st) {
+        merged[out_index * CASCADE_STYLES + st] = vec4(sum[st], 0.0);
+    }
+}
+
+void run_intervals() {
+    uint slots_per_probe = params.bins * 4u;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.probe_count * slots_per_probe) {
+        return;
+    }
+    uint local = params.probe_first + gid / slots_per_probe;
+    uint slot = gid % slots_per_probe;
+    uint bin = slot / 4u;
+    uint link = slot % 4u;
+    uint probe_index = params.probe_base + local;
+    uint out_index = (local - params.output_probe_first) * slots_per_probe + slot;
+
+    GpuProbe probe = probes[probe_index];
+    bool top = probe_traces_to_infinity(probe, params.level);
+    bool traced = top ? link == 0u : probe.upper[link] != NO_PROBE;
+    if (!traced) {
+        GpuTracedSegment none;
+        none.radiance = vec3(0.0);
+        none.transmittance = 0.0;
+        none.hit_source = 0u;
+        none.hit_t = 0.0;
+        none.traced = 0u;
+        none.reserved = 0u;
+        intervals[out_index] = none;
+        return;
+    }
+    intervals[out_index] = trace_interval(probe_index, bin, link);
+}
+
+shared uint wg_probe_lo;
+shared uint wg_probe_hi;
+
+uint find_record_probe(uint record, uint lo, uint hi) {
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1u;
+        if (record_offsets[params.probe_base + mid] <= record) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+void run_record() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (CASCADE_READ_OUTPUTS != 0u && params.level > 0u) {
+        if (gid >= params.luxel_count) {
+            return;
+        }
+        // Invocation = a segment slot of a listed output: its 4 bins x max(4, m^2) slots, bin-major.
+        // outputs = bins / 4 is always a power of two; slots is a power of two for m = 1, 2 (default).
+        uint slots = max(4u, params.rays_per_bin);
+        uint outputs = params.bins >> 2u;
+        uint out_shift = uint(findMSB(outputs));
+        uint out_mask = outputs - 1u;
+        uint o;
+        uint bin_in_out;
+        uint rank;
+        if ((slots & (slots - 1u)) == 0u) {
+            uint slot_shift = uint(findMSB(slots));
+            uint per_out_shift = slot_shift + 2u;
+            o = read_list[params.output_probe_first + (gid >> per_out_shift)];
+            uint slot = gid & ((1u << per_out_shift) - 1u);
+            rank = slot & (slots - 1u);
+            bin_in_out = slot >> slot_shift;
+        } else {
+            uint per_output = BRANCHING * slots;
+            o = read_list[params.output_probe_first + gid / per_output];
+            uint slot = gid % per_output;
+            rank = slot % slots;
+            bin_in_out = slot / slots;
+        }
+        uint probe_index = params.probe_base + (o >> out_shift);
+        uint per_bin = segments_per_bin(probes[probe_index], params.level);
+        if (rank >= per_bin) {
+            return;  // a link the probe does not have
+        }
+        uint r = ((o & out_mask) * BRANCHING + bin_in_out) * per_bin + rank;
+        trace_record(probe_index, r, record_offsets[probe_index] + r);
+        return;
+    }
+    // Workgroup-level binary search: 64 consecutive records span only 1-4 consecutive probes.
+    // All lanes participate in barrier() before out-of-range lanes exit.
+    if (gl_LocalInvocationID.x == 0u) {
+        uint wg_first_gid = gl_WorkGroupID.x * 64u;
+        uint wg_last_gid = min(wg_first_gid + 63u, params.luxel_count > 0u ? params.luxel_count - 1u : 0u);
+        uint p_end = params.probe_first + params.probe_count;
+        uint lo0 = find_record_probe(params.output_probe_first + wg_first_gid, params.probe_first, p_end);
+        uint lo1 = find_record_probe(params.output_probe_first + wg_last_gid, lo0, p_end);
+        wg_probe_lo = lo0;
+        wg_probe_hi = min(lo1 + 1u, p_end);
+    }
+    barrier();
+    if (gid >= params.luxel_count) {
+        return;
+    }
+    uint record = params.output_probe_first + gid;
+    uint lo = find_record_probe(record, wg_probe_lo, wg_probe_hi);
+    uint probe_index = params.probe_base + lo;
+    trace_record(probe_index, record - record_offsets[probe_index], record);
+}
+
+void main() {
+    if (CASCADE_MODE == CASCADE_MODE_RECORD_ONLY) {
+        run_record();
+        return;
+    }
+    if (CASCADE_MODE == CASCADE_MODE_MERGE) {
+        if (CASCADE_STYLES == 1u) {
+            run_merge();
+        } else {
+            run_merge_batch();
+        }
+    } else {
+        run_intervals();
+    }
+}

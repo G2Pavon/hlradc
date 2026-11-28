@@ -1,0 +1,126 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Reconstruction of unsampled luxels (not luxel_is_sampled: invalid, and not valued by their footprint) by
+// dilation, a line-by-line port of scene::dilate_unsampled_luxels (src/lib/SceneLib/src/LuxelDilation.cpp):
+// sampled luxels are never written; every other luxel of a face takes the weighted mean of its
+// neighbours known before the current sweep (edge neighbours DILATION_ORTHOGONAL_WEIGHT, corners
+// DILATION_DIAGONAL_WEIGHT, order (-1,-1) (0,-1) (1,-1) (-1,0) (1,0) (-1,1) (0,1) (1,1)), sweep
+// after sweep until nothing changes. A face without a sampled luxel is left as it is.
+//
+// One invocation per face (GpuFace): a face's luxels belong to it alone, so faces are
+// independent and the result does not depend on scheduling. Faces have at most 18 x 18 luxels
+// (bsp::kMaxLuxelRectSteps + 1), so the known-mask fits 11 words.
+//
+// Bindings (std430): 0 GpuFace[] (per face), 1 GpuLuxel[] (flags), 2 vec4 values[] (read-write,
+// per luxel). Counts come from the push constants.
+
+#include "dilation_constants.glsl"
+#include "scene_types.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Faces {
+    GpuFace faces[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Luxels {
+    GpuLuxel luxels[];
+};
+layout(std430, set = 0, binding = 2) buffer Values {
+    vec4 values[];
+};
+
+layout(push_constant) uniform Params {
+    uint face_count;  // real faces
+    uint luxel_count;    // real luxels (values entries)
+    uint reserved0;
+    uint reserved1;
+} params;
+
+const uint MAX_SIDE = 18u;
+const uint MASK_WORDS = 11u;  // ceil(18 * 18 / 32)
+
+void main() {
+    uint face = gl_GlobalInvocationID.x;
+    if (face >= params.face_count) {
+        return;
+    }
+    GpuFace surface = faces[face];
+    if ((surface.flags & GPU_FACE_LIGHTMAPPED) == 0u) {
+        return;
+    }
+    uint w = surface.size & 0xFFFFu;
+    uint h = surface.size >> 16u;
+    uint first = surface.first_luxel;
+    if (w == 0u || h == 0u || w > MAX_SIDE || h > MAX_SIDE || first + w * h > params.luxel_count) {
+        return;
+    }
+
+    uint known[MASK_WORDS];
+    for (uint i = 0u; i < MASK_WORDS; ++i) {
+        known[i] = 0u;
+    }
+    uint valid = 0u;
+    uint invalid = 0u;
+    for (uint k = 0u; k < w * h; ++k) {
+        if (luxel_is_sampled(luxels[first + k].flags)) {
+            known[k >> 5u] |= 1u << (k & 31u);
+            ++valid;
+        } else {
+            ++invalid;
+        }
+    }
+    if (invalid == 0u || valid == 0u) {
+        return;
+    }
+
+    // `known` is frozen during a sweep: luxels filled in it are marked in `fresh` and join `known`
+    // only when the sweep ends (no array copies: the snapshot semantics must not depend on how a
+    // compiler handles local array assignment).
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        uint fresh[MASK_WORDS];
+        for (uint i = 0u; i < MASK_WORDS; ++i) {
+            fresh[i] = 0u;
+        }
+        for (uint y = 0u; y < h; ++y) {
+            for (uint x = 0u; x < w; ++x) {
+                uint k = y * w + x;
+                if ((known[k >> 5u] & (1u << (k & 31u))) != 0u) {
+                    continue;
+                }
+                precise vec3 sum = vec3(0.0);
+                precise float weight = 0.0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) {
+                            continue;
+                        }
+                        int nx = int(x) + dx;
+                        int ny = int(y) + dy;
+                        if (nx < 0 || ny < 0 || nx >= int(w) || ny >= int(h)) {
+                            continue;
+                        }
+                        uint n = uint(ny) * w + uint(nx);
+                        if ((known[n >> 5u] & (1u << (n & 31u))) == 0u) {
+                            continue;
+                        }
+                        float wn = (dx == 0 || dy == 0) ? DILATION_ORTHOGONAL_WEIGHT : DILATION_DIAGONAL_WEIGHT;
+                        precise vec3 term = values[first + n].xyz * wn;
+                        sum = sum + term;
+                        weight = weight + wn;
+                    }
+                }
+                if (weight > 0.0) {
+                    values[first + k] = vec4(sum / weight, 0.0);
+                    fresh[k >> 5u] |= 1u << (k & 31u);
+                    changed = true;
+                }
+            }
+        }
+        for (uint i = 0u; i < MASK_WORDS; ++i) {
+            known[i] |= fresh[i];
+        }
+    }
+}

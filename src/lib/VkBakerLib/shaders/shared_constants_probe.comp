@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Writes every shared constant out as raw 32-bit words, so a device test can compare
+// them bit for bit with the C++ constants they mirror.
+//
+//   words[0] BARYCENTRIC_EPSILON       words[4] SLAB_POP_FACTOR
+//   words[1] BARYCENTRIC_UPPER_BOUND   words[5] DET_EPSILON
+//   words[2] SLAB_SLACK                words[6] NORMAL_OFFSET_EPSILON
+//   words[3] BVH_MAX_DEPTH (uint)
+//   words[7] MIN_LIGHT_DISTANCE        words[9] SHADOW_END_INSET
+//   words[8] FACING_EPSILON            words[10] NEGLIGIBLE_IRRADIANCE
+//   words[11] INV_PI   words[12] NO_PROBE   words[13] NO_HIT   words[14] BRANCHING
+//   words[15] GPU_FACE_LIGHTMAPPED   words[16] FRONT_ONLY_ZONE
+//   words[17] GPU_LUXEL_INVALID   words[18] DILATION_ORTHOGONAL_WEIGHT   words[19] DILATION_DIAGONAL_WEIGHT
+//   words[20] VISIBILITY_POINTS_PER_PROJECTED_SOLID_ANGLE
+//   words[22] WIDE_STACK_SIZE   words[23] NO_WIDE_CHILD   words[24] PACKED_RECORD_MISS   words[25] PROBE_TRACES_TO_INFINITY
+//   words[26] PROBE_CORNER_HYBRID
+
+#include "bvh_constants.glsl"
+#include "direct_constants.glsl"
+#include "cascade_constants.glsl"
+#include "scene_types.glsl"
+#include "dilation_constants.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Constants {
+    uint words[];
+};
+
+void main() {
+    words[0] = floatBitsToUint(BARYCENTRIC_EPSILON);
+    words[1] = floatBitsToUint(BARYCENTRIC_UPPER_BOUND);
+    words[2] = floatBitsToUint(SLAB_SLACK);
+    words[3] = BVH_MAX_DEPTH;
+    words[4] = floatBitsToUint(SLAB_POP_FACTOR);
+    words[5] = floatBitsToUint(DET_EPSILON);
+    words[6] = floatBitsToUint(NORMAL_OFFSET_EPSILON);
+    words[7] = floatBitsToUint(MIN_LIGHT_DISTANCE);
+    words[8] = floatBitsToUint(FACING_EPSILON);
+    words[9] = floatBitsToUint(SHADOW_END_INSET);
+    words[10] = floatBitsToUint(NEGLIGIBLE_IRRADIANCE);
+    words[11] = floatBitsToUint(INV_PI);
+    words[12] = NO_PROBE;
+    words[13] = NO_HIT;
+    words[14] = BRANCHING;
+    words[15] = GPU_FACE_LIGHTMAPPED;
+    words[16] = floatBitsToUint(FRONT_ONLY_ZONE);
+    words[17] = GPU_LUXEL_INVALID;
+    words[18] = floatBitsToUint(DILATION_ORTHOGONAL_WEIGHT);
+    words[19] = floatBitsToUint(DILATION_DIAGONAL_WEIGHT);
+    words[20] = floatBitsToUint(VISIBILITY_POINTS_PER_PROJECTED_SOLID_ANGLE);
+    words[21] = GPU_LUXEL_VALUED_BY_FOOTPRINT;
+    words[22] = WIDE_STACK_SIZE;
+    words[23] = NO_WIDE_CHILD;
+    words[24] = PACKED_RECORD_MISS;
+    words[25] = PROBE_TRACES_TO_INFINITY;
+    words[26] = PROBE_CORNER_HYBRID;
+}

@@ -1,0 +1,76 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Echoes the first luxel and the first light of the uploaded buffers, bit for bit,
+// into a plain uint buffer, and writes one vec4 irradiance texel per luxel. It proves
+// that the CPU and GPU agree on the std430 layout of the scene structs and of the
+// output buffer: the compiled SPIR-V decorations are checked by unit tests and, once
+// a device is available, so are the values read back.
+//
+// Dispatch one invocation per luxel (local_size_x = 1).
+
+#include "scene_types.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Luxels {
+    GpuLuxel luxels[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer Lights {
+    GpuLight lights[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Probe {
+    uint words[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer Irradiance {
+    vec4 irradiance[];
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(luxels.length())) {
+        return;
+    }
+
+    // Output contract: xyz = a recognizable function of the luxel, w = 0.
+    irradiance[i] = vec4(luxels[i].position, 0.0);
+
+    if (i != 0u) {
+        return;
+    }
+
+    // Words 0..7: luxel 0 as 8 raw 32-bit words.
+    GpuLuxel l = luxels[0];
+    words[0] = floatBitsToUint(l.position.x);
+    words[1] = floatBitsToUint(l.position.y);
+    words[2] = floatBitsToUint(l.position.z);
+    words[3] = l.face_index;
+    words[4] = floatBitsToUint(l.normal.x);
+    words[5] = floatBitsToUint(l.normal.y);
+    words[6] = floatBitsToUint(l.normal.z);
+    words[7] = l.flags;
+
+    // Words 8..19: light 0 as 12 raw 32-bit words (only if there is one).
+    if (lights.length() > 0) {
+        GpuLight g = lights[0];
+        words[8]  = floatBitsToUint(g.position.x);
+        words[9]  = floatBitsToUint(g.position.y);
+        words[10] = floatBitsToUint(g.position.z);
+        words[11] = g.type;
+        words[12] = floatBitsToUint(g.direction.x);
+        words[13] = floatBitsToUint(g.direction.y);
+        words[14] = floatBitsToUint(g.direction.z);
+        words[15] = floatBitsToUint(g.cos_inner);
+        words[16] = floatBitsToUint(g.strength.x);
+        words[17] = floatBitsToUint(g.strength.y);
+        words[18] = floatBitsToUint(g.strength.z);
+        words[19] = floatBitsToUint(g.cos_outer);
+    }
+
+    // Words 20, 21: element counts as the shader derives them from buffer size / stride.
+    words[20] = uint(luxels.length());
+    words[21] = uint(lights.length());
+}

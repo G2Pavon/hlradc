@@ -1,0 +1,163 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Direct lighting: for every luxel, the direct delivered by every light that can see it, plus
+// the scene's flat ambient baseline. One invocation per luxel.
+//
+// The formulas depend on the photometric profile (specialization constant PHOTOMETRIC_PROFILE,
+// scene::PhotometricProfile; src/lib/SceneLib/include/scene/PhotometricPolicy.h), in linear units
+// (src/lib/SceneLib/include/scene/LightUnits.h). VhltEmulation (0) is the reference compiler's
+// GatherSampleLight (GoldSrc's qrad lightmap.c):
+//   point        E = I * (N.L) / max(d, 1)^2
+//   spot         E = I * (N.L) * a / max(d, 1)^2, where a is the cosine between the spot axis and
+//                the direction from the light to the receiver; zero for a <= cos_outer and scaled
+//                by (a - cos_outer) / (cos_inner - cos_outer) for cos_outer < a <= cos_inner
+//   directional  E = I * (N.L), no falloff, L pointing back toward the sun
+// ModernPhysical (1) drops the two compiler terms: exact inverse-square falloff, no distance clamp
+// (d > 0 always: a receiver on the light is skipped), and spots without the extra factor a (uniform
+// intensity inside the inner cone, the same linear ramp to the outer cone):
+//   point        E = I * (N.L) / d^2
+//   spot         E = I * (N.L) * ramp / d^2
+//   directional  as above
+// All are multiplied by visibility, found with an occlusion (shadow) ray through the software BVH.
+//
+// Texture lights (emitters) are direct light too, the same in both profiles (next-event estimation,
+// include/emitter_solid_angle.glsl, scene/EmitterSampling.h): for an emitter whose front faces the receiver,
+//   E = L * F * V,   F = projected solid angle of its polygon clipped to the receiver's hemisphere
+//                        (Lambert's formula, exact),
+//                    V = sum f_k v_k / sum f_k over its first K visibility points
+//                        (f_k = cos_receiver cos_emitter / d^2, v_k = 1 for a clear shadow ray),
+// K = visibility_points_for(F, point_count). The cascades never see emission: it enters the bounces
+// through this output.
+// Light intensities arrive with the profile's authoring conventions already folded in on the CPU
+// (VHLT's intensity cubing and `_fade`: scene::PhotometricPolicy::point_intensity).
+//
+// The receiver point is the luxel's surface point pushed NORMAL_OFFSET_EPSILON along its normal,
+// like the compiler's sample positions: distances, angles and the shadow ray all start there.
+// Receiver cosines use the luxel's SHADING normal (binding 8: the Phong normal of a faceted curved
+// surface, or the flat normal), while light must still arrive from above the geometric surface.
+//
+// Texture lights are read through candidate sets (scene/CandidateSets.h): a luxel walks only the
+// emitters of its set (ascending indices), whatever produced the sets. An emitter outside the set
+// is one that adds nothing to this luxel, so the sum over the set is the sum over all emitters.
+//
+// Bindings (std430): 0 BVH nodes, 1 BVH triangles, 2 luxels, 3 lights, 4 output direct
+// (vec4 per luxel, rgb + reserved 0), 5 emitters, 6 emitter polygon vertices, 7 emitter visibility
+// points, 8 shading normals (vec4 per luxel), 9 the luxels' candidate sets (uint per luxel), 10 the
+// sets' offsets (uint[sets + 1]), 11 the sets' members (uint emitter indices). Empty arrays are
+// uploaded as one dummy element, so counts come from the push constants, never from length();
+// bindings 9-11 are read only when emitter_count > 0.
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+#include "direct_constants.glsl"
+#include "scene_types.glsl"
+
+layout(local_size_x = 64) in;
+
+// scene::PhotometricProfile of the bake (PROFILE_VHLT_EMULATION or PROFILE_MODERN_PHYSICAL).
+layout(constant_id = 0) const uint PHOTOMETRIC_PROFILE = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Luxels {
+    GpuLuxel luxels[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer Lights {
+    GpuLight lights[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer Direct {
+    vec4 direct[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer Emitters {
+    GpuEmitter emitters[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer EmitterVertices {
+    GpuPoint emitter_vertices[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer EmitterPoints {
+    GpuPoint emitter_points[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer ShadingNormals {
+    vec4 shading_normals[];
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer SampleEmitterSets {
+    uint sample_emitter_sets[];
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer EmitterSetOffsets {
+    uint emitter_set_offsets[];
+};
+
+layout(std430, set = 0, binding = 11) readonly buffer EmitterSetMembers {
+    uint emitter_set_members[];
+};
+
+// Point and spot lights by candidate set (M14 phase 3; one set holding every light when the scene
+// has none): a light outside a sample's set adds nothing to it (it is hidden by world geometry).
+layout(std430, set = 0, binding = 12) readonly buffer SampleLightSets {
+    uint sample_light_sets[];
+};
+
+layout(std430, set = 0, binding = 13) readonly buffer LightSetOffsets {
+    uint light_set_offsets[];
+};
+
+layout(std430, set = 0, binding = 14) readonly buffer LightSetMembers {
+    uint light_set_members[];
+};
+
+layout(push_constant) uniform Params {
+    uint luxel_offset;   // first luxel of this dispatch
+    uint luxel_count;    // luxels in this dispatch
+    uint light_count;    // real lights (0: only the ambient baseline)
+    uint node_count;     // real BVH nodes (0: nothing casts shadows)
+    vec4 ambient;        // rgb: flat baseline added to every luxel
+    uint emitter_count;  // real emitters (texture lights)
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} params;
+
+#include "bvh_traversal.glsl"
+#include "emitter_solid_angle.glsl"
+#include "direct_shading.glsl"
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.luxel_count) {
+        return;
+    }
+    uint index = params.luxel_offset + gid;
+
+    GpuLuxel luxel = luxels[index];
+    if ((luxel.flags & GPU_LUXEL_INVALID) != 0u) {
+        // Trace origin inside a wall: not a sample of the surface. Its value is reconstructed from
+        // valid neighbours afterwards (luxel_dilate.comp); only the uniform ambient is written here.
+        direct[index] = vec4(params.ambient.xyz, 0.0);
+        return;
+    }
+    vec3 normal = luxel.normal;
+    vec3 shading = shading_normals[index].xyz;
+    vec3 origin = luxel.position + normal * NORMAL_OFFSET_EPSILON;
+
+    // The sample's candidate sets (their buffers hold one placeholder element when the scene has no
+    // lights / texture lights: never read them then).
+    uint light_set = params.light_count != 0u ? sample_light_sets[index] : 0u;
+    uint emitter_set = params.emitter_count != 0u ? sample_emitter_sets[index] : 0u;
+    vec3 total = direct_irradiance(light_set, emitter_set, origin, normal, shading);
+    direct[index] = vec4(total + params.ambient.xyz, 0.0);
+}

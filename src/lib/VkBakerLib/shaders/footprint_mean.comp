@@ -1,0 +1,48 @@
+#version 450
+
+// Footprint luxels (M10 phase 1c, scene/Footprint.h): a boundary luxel whose 16 x 16 texel
+// footprint is cut by geometry takes the mean of its footprint sub-samples, which are traced like
+// luxels and stored after them. A line-by-line port of scene::average_footprints: the sub-samples
+// are summed in order, then divided by their count.
+//
+// One invocation per footprint luxel: each writes only its own luxel and reads only sub-samples
+// (never written here), so the result does not depend on scheduling.
+//
+// Bindings (std430): 0 uvec4 footprint[] (luxel, first_sample, sample_count, 0; scene::FootprintLuxel
+// of an expanded scene, first_sample relative to sample_base), 1 vec4 values[] (read-write, luxels
+// then sub-samples). Counts come from the push constants.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Footprint {
+    uvec4 footprint[];
+};
+layout(std430, set = 0, binding = 1) buffer Values {
+    vec4 values[];
+};
+
+layout(push_constant) uniform Params {
+    uint footprint_count;
+    uint sample_base;
+    uint value_count;
+    uint reserved;
+} params;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.footprint_count) {
+        return;
+    }
+    uvec4 f = footprint[index];
+    uint luxel = f.x;
+    uint first = params.sample_base + f.y;
+    uint count = f.z;
+    if (count == 0u || luxel >= params.value_count || first + count > params.value_count) {
+        return;
+    }
+    precise vec3 sum = vec3(0.0);
+    for (uint k = 0u; k < count; ++k) {
+        sum = sum + values[first + k].xyz;
+    }
+    values[luxel] = vec4(sum / float(count), 0.0);
+}

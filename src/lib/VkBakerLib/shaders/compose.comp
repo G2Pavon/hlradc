@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Composition of a luxel's irradiance after a cascade solve:
+//     out[luxel] = (direct[luxel] + indirect[probe_of_sample[luxel]]) + ambient
+// (with several lightstyles interleaved in direct and indirect, those of the style being composed)
+// One invocation per luxel. The host composes E_src for the next bounce with ambient = 0 and the
+// final lightmap with the scene's flat ambient floor (which is therefore never bounced).
+//
+// Bindings (std430): 0 direct irradiance (vec4 per luxel), 1 indirect irradiance (vec4 per cell),
+// 2 cell of each luxel (uint), 3 output (vec4 per luxel). Counts come from the push constants.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Direct {
+    vec4 direct[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Indirect {
+    vec4 indirect[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer ProbeOfSample {
+    uint probe_of_sample[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer Composed {
+    vec4 composed[];
+};
+
+layout(push_constant) uniform Params {
+    uint luxel_offset;  // first luxel of this dispatch
+    uint luxel_count;   // luxels in this dispatch
+    uint cell_count;    // real cells (indirect entries)
+    uint styles_and_style;    // lightstyles interleaved in `direct` and `indirect`: low 16 bits (0 = 1), and the style
+                        // this dispatch composes in the high 16 bits (milestone 13)
+    vec4 ambient;       // rgb: flat floor added last (0 when composing a bounce source)
+} params;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= params.luxel_count) {
+        return;
+    }
+    uint luxel = params.luxel_offset + gid;
+    uint cell = probe_of_sample[luxel];
+    uint styles = max(params.styles_and_style & 0xFFFFu, 1u);
+    uint style = params.styles_and_style >> 16u;
+    vec3 bounced = cell < params.cell_count ? indirect[cell * styles + style].xyz : vec3(0.0);
+    precise vec3 total = direct[luxel * styles + style].xyz + bounced;
+    precise vec3 result = total + params.ambient.xyz;
+    composed[luxel] = vec4(result, 0.0);
+}

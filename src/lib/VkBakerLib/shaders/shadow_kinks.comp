@@ -1,0 +1,116 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Shadow-kink detection for the anti-aliasing pass (shadow_aa.comp): one invocation per luxel of the scene.
+// A luxel is flagged when, on some line through it on its own face (u, v and both diagonals, both
+// neighbours eligible), the second difference of its direct light 2c - a - b reaches `threshold`
+// output levels on some channel (the profile's curve, continuous: scale * L^exponent, clamped to
+// 255). A linear gradient (light falloff) has none; a shadow step has one on both of its sides.
+// Only eligible luxels (valid, not footprint luxels: uploaded mask) are flagged or read.
+//
+// Bindings: 0 GpuFace[] (face rectangles), 1 uint eligible[] (per luxel), 2 vec4 direct[]
+// (the direct pass's), 3 uint flagged[] (output, per luxel), 4 GpuLuxel[] (each luxel's face).
+
+#include "scene_types.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Faces {
+    GpuFace faces[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Eligible {
+    uint eligible[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Direct {
+    vec4 direct[];
+};
+layout(std430, set = 0, binding = 3) writeonly buffer Flagged {
+    uint flagged[];
+};
+layout(std430, set = 0, binding = 4) readonly buffer Luxels {
+    GpuLuxel luxels[];  // for each luxel's face
+};
+
+// Footprint luxels (baker/ShadowAaFolds.h): first sub-sample | count << 29, or NO_SHADOW_AA_FOOTPRINT.
+layout(std430, set = 0, binding = 5) readonly buffer Footprints {
+    uint footprint_of[];
+};
+
+const uint NO_SHADOW_AA_FOOTPRINT = 0xFFFFFFFFu;
+
+layout(push_constant) uniform Params {
+    uint luxel_offset; // first luxel of this dispatch
+    uint luxel_count;  // luxels in this dispatch
+    float scale;       // the output curve: byte = scale * L'^exponent
+    float exponent;
+    float threshold;   // levels
+    float shoulder_knee;
+    uint reserved1;
+    uint reserved2;
+} params;
+
+// A luxel's direct light as the reconstruction will leave it: a footprint luxel's is its sub-samples' mean.
+vec3 value_of(uint i) {
+    uint fp = footprint_of[i];
+    if (fp == NO_SHADOW_AA_FOOTPRINT) {
+        return direct[i].xyz;
+    }
+    uint first = fp & 0x1FFFFFFFu;
+    uint count = fp >> 29u;
+    vec3 sum = vec3(0.0);
+    for (uint k = 0u; k < count; ++k) {
+        sum += direct[first + k].xyz;
+    }
+    return sum / float(count);
+}
+
+vec3 encoded(uint i) {
+    vec3 l = max(value_of(i), vec3(0.0));
+    if (params.shoulder_knee > 0.0) {
+        float span = 1.0 - params.shoulder_knee;
+        vec3 x = max(l - vec3(params.shoulder_knee), vec3(0.0)) / span;
+        vec3 s = vec3(params.shoulder_knee) + span * (x / (1.0 + x));
+        l = mix(l, s, greaterThan(l, vec3(params.shoulder_knee)));
+    }
+    return min(params.scale * pow(l, vec3(params.exponent)), vec3(255.0));
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= params.luxel_count) {
+        return;
+    }
+    uint i = params.luxel_offset + gl_GlobalInvocationID.x;
+    if (eligible[i] != 1u) {
+        flagged[i] = 0u;
+        return;
+    }
+    GpuFace s = faces[luxels[i].face_index];
+    int w = int(s.size & 0xFFFFu);
+    int h = int(s.size >> 16u);
+    int k = int(i - s.first_luxel);
+    int x = k % w;
+    int y = k / w;
+    vec3 c = encoded(i);
+    float worst = 0.0;
+    const ivec2 lines[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+    for (int l = 0; l < 4; ++l) {
+        ivec2 a = ivec2(x, y) - lines[l];
+        ivec2 b = ivec2(x, y) + lines[l];
+        bool a_ok = a.x >= 0 && a.y >= 0 && a.x < w && a.y < h;
+        bool b_ok = b.x >= 0 && b.y >= 0 && b.x < w && b.y < h;
+        uint ia = a_ok ? s.first_luxel + uint(a.y * w + a.x) : 0u;
+        uint ib = b_ok ? s.first_luxel + uint(b.y * w + b.x) : 0u;
+        a_ok = a_ok && eligible[ia] != 0u;
+        b_ok = b_ok && eligible[ib] != 0u;
+        if (a_ok && b_ok) {
+            vec3 d = abs(2.0 * c - encoded(ia) - encoded(ib));
+            worst = max(worst, max(d.x, max(d.y, d.z)));
+        } else if (a_ok != b_ok) {
+            // Single-sided border or 2-wide face: flag only steep shadow steps (4x threshold).
+            vec3 nb = encoded(a_ok ? ia : ib);
+            vec3 d = abs(c - nb);
+            worst = max(worst, 0.5 * max(d.x, max(d.y, d.z)));
+        }
+    }
+    flagged[i] = worst >= 2.0 * params.threshold ? 1u : 0u;
+}

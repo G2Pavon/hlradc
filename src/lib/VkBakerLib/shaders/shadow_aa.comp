@@ -1,0 +1,344 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Box-integrated direct light at the luxels of a shadow kink (shadow_kinks.comp flags them): one
+// invocation per listed luxel evaluates the direct shading (include/direct_shading.glsl, exactly
+// direct_lighting.comp's) at the 3 x 3 cell centres of a box `width` luxels wide around it, in the
+// plane of its chart lattice (step_u, step_v), and writes their mean. The centre's value is the one
+// the direct pass wrote (the passes run without the ambient: it is composed at the end of the bake). A point counts only if the
+// segment from the luxel's trace origin to its own is clear (a point past a wall or inside a
+// corner is not part of what the luxel sees); the centre always counts. Each listed luxel writes
+// only its own value, in a fixed order: the result does not depend on scheduling.
+//
+// Next to a fold of its face (milestone 16, baker/ShadowAaFolds.h) a point past the fold's edge is
+// unfolded onto the neighbour face (same distance from the edge, the neighbour's normal, the luxel's
+// shading normal) and counts when the path over the edge (via the point 1 unit off both
+// planes) is clear.
+//
+// Bindings 0-14 as direct_lighting.comp (4, the direct, is read-write here), 15 uvec4 entries
+// (luxel, chart, fold or NO_SHADOW_AA_FOLD, 0), 16 vec4 chart steps (step_u, step_v per chart), 17 the
+// fold records, 18 the footprints, 19 the box points' values (SHADOW_AA_MODE POINTS writes, SUM reads).
+//
+// Three modes (SHADOW_AA_MODE) give the same floats: WHOLE evaluates a luxel's 8 points in one invocation,
+// POINTS evaluates one point per invocation (8 neighbouring lanes trace from one origin to nearby
+// points: the rays of a wave walk alike; milestone 28 8.1(a)), then SUM adds them in WHOLE's order.
+
+#include "bvh_constants.glsl"
+#include "bvh_types.glsl"
+#include "direct_constants.glsl"
+#include "scene_types.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint PHOTOMETRIC_PROFILE = 0u;
+// baker::ShadowAaMode (kShadowAaModeConstantId): WHOLE, one invocation per listed luxel evaluating its 8 box
+// points in turn; POINTS, one invocation per box point writing (value, counts) to binding 19; SUM, one
+// invocation per listed luxel adding binding 19's points in WHOLE's order (milestone 28, 8.1(a)).
+layout(constant_id = 1) const uint SHADOW_AA_MODE = 0u;
+const uint SHADOW_AA_MODE_WHOLE = 0u;
+const uint SHADOW_AA_MODE_POINTS = 1u;
+const uint SHADOW_AA_MODE_SUM = 2u;
+const uint SHADOW_AA_BOX_POINTS = 8u;
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodes {
+    GpuWideNode nodes[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BvhTriangles {
+    GpuTriangle triangles[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer Luxels {
+    GpuLuxel luxels[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer Lights {
+    GpuLight lights[];
+};
+
+layout(std430, set = 0, binding = 4) buffer Direct {
+    vec4 direct[];
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer Emitters {
+    GpuEmitter emitters[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer EmitterVertices {
+    GpuPoint emitter_vertices[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer EmitterPoints {
+    GpuPoint emitter_points[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer ShadingNormals {
+    vec4 shading_normals[];
+};
+
+layout(std430, set = 0, binding = 9) readonly buffer SampleEmitterSets {
+    uint sample_emitter_sets[];
+};
+
+layout(std430, set = 0, binding = 10) readonly buffer EmitterSetOffsets {
+    uint emitter_set_offsets[];
+};
+
+layout(std430, set = 0, binding = 11) readonly buffer EmitterSetMembers {
+    uint emitter_set_members[];
+};
+
+// Point and spot lights by candidate set (M14 phase 3; one set holding every light when the scene
+// has none): a light outside a sample's set adds nothing to it (it is hidden by world geometry).
+layout(std430, set = 0, binding = 12) readonly buffer SampleLightSets {
+    uint sample_light_sets[];
+};
+
+layout(std430, set = 0, binding = 13) readonly buffer LightSetOffsets {
+    uint light_set_offsets[];
+};
+
+layout(std430, set = 0, binding = 14) readonly buffer LightSetMembers {
+    uint light_set_members[];
+};
+
+layout(std430, set = 0, binding = 15) readonly buffer Entries {
+    uvec4 entries[];  // (luxel, chart, fold, 0)
+};
+
+layout(std430, set = 0, binding = 16) readonly buffer ChartSteps {
+    vec4 chart_steps[];  // 2 per chart: step_u, step_v
+};
+
+struct GpuShadowAaFold {
+    vec3 start;
+    float span;
+    vec3 direction;
+    float reserved0;
+    vec3 outward;
+    float reserved1;
+    vec3 inward;
+    float reserved2;
+    vec3 normal;
+    float reserved3;
+};
+
+layout(std430, set = 0, binding = 17) readonly buffer Folds {
+    GpuShadowAaFold folds[];
+};
+
+layout(std430, set = 0, binding = 18) readonly buffer Footprints {
+    uint footprint_of[];  // baker/ShadowAaFolds.h: first sub-sample | count << 29, or NO_SHADOW_AA_FOOTPRINT
+};
+
+layout(std430, set = 0, binding = 19) buffer AreaPoints {
+    vec4 area_points[];  // POINTS / SUM: per entry its 8 box points, (direct light, 1 if it counts else 0)
+};
+
+const uint NO_SHADOW_AA_FOOTPRINT = 0xFFFFFFFFu;
+const uint NO_SHADOW_AA_FOLD = 0xFFFFFFFFu;
+// A point closer to the fold's edge line stays on the luxel's plane (on the line both sides are
+// the same point; rounding must not pick the side): baker::kShadowAaFoldMinPast.
+const float SHADOW_AA_FOLD_MIN_PAST = 1.0e-3;
+
+layout(push_constant) uniform Params {
+    uint luxel_offset;   // unused here (the entries name luxels)
+    uint luxel_count;    // unused here
+    uint light_count;    // real lights
+    uint node_count;     // real BVH nodes
+    vec4 ambient;        // rgb: flat baseline added to the mean
+    uint emitter_count;  // real emitters
+    uint entry_offset;   // first entry of this dispatch
+    uint entry_count;    // entries in this dispatch
+    float width;         // box width in luxels (VHLT's -blur, 1.5)
+} params;
+
+#include "bvh_traversal.glsl"
+#include "emitter_solid_angle.glsl"
+#include "direct_shading.glsl"
+
+// Whether the segment from `from` to `to` crosses no occluder (front-only zone at `from`).
+bool segment_clear(vec3 from, vec3 to) {
+    vec3 d = to - from;
+    float len = length(d);
+    return !(len > 0.0) || !bvh_occluded(from, d / len, FRONT_ONLY_ZONE, len);
+}
+
+// What every point of one listed luxel shares.
+struct ShadowAaLuxel {
+    uvec4 entry;
+    uint index;
+    vec3 position;
+    vec3 normal;
+    vec3 shading;
+    vec3 centre;
+    vec3 origin;
+    uint light_set;
+    uint emitter_set;
+    vec3 step_u;
+    vec3 step_v;
+    float cell;
+    bool from_sub;
+    uint first_sub;
+    uint sub_count;
+};
+
+ShadowAaLuxel shadow_aa_luxel(uint entry_index) {
+    ShadowAaLuxel a;
+    a.entry = entries[entry_index];
+    a.index = a.entry.x;
+    GpuLuxel luxel = luxels[a.index];
+    a.position = luxel.position;
+    a.normal = luxel.normal;
+    a.shading = shading_normals[a.index].xyz;
+    a.centre = luxel.position + a.normal * NORMAL_OFFSET_EPSILON;
+    // An invalid footprint luxel (centre in solid) is seen from its first sub-sample: its trace
+    // origin reaches the box points, its light sets light them, its centre value is the sub-samples'
+    // mean (baker/ShadowAaFolds.h).
+    uint fp = footprint_of[a.index];
+    a.first_sub = fp & 0x1FFFFFFFu;
+    a.sub_count = fp >> 29u;
+    a.from_sub = fp != NO_SHADOW_AA_FOOTPRINT && (luxel.flags & GPU_LUXEL_INVALID) != 0u;
+    uint sets_of = a.from_sub ? a.first_sub : a.index;
+    a.origin = a.from_sub ? luxels[a.first_sub].position + a.normal * NORMAL_OFFSET_EPSILON : a.centre;
+    a.light_set = params.light_count != 0u ? sample_light_sets[sets_of] : 0u;
+    a.emitter_set = params.emitter_count != 0u ? sample_emitter_sets[sets_of] : 0u;
+    a.step_u = chart_steps[2u * a.entry.y].xyz;
+    a.step_v = chart_steps[2u * a.entry.y + 1u].xyz;
+    a.cell = params.width / 3.0;
+    return a;
+}
+
+// The centre is the direct pass's own value for this luxel (written without the ambient, which
+// is added once, at the end of the bake): only the 8 other points are evaluated here.
+vec3 shadow_aa_centre(ShadowAaLuxel a) {
+    vec3 total = direct[a.index].xyz;
+    if (a.from_sub) {
+        total = vec3(0.0);
+        for (uint k = 0u; k < a.sub_count; ++k) {
+            total += direct[a.first_sub + k].xyz;
+        }
+        total /= float(a.sub_count);
+    }
+    return total;
+}
+
+// The box point (gx, gy) (each in -1..1, not both 0): whether it counts, and its direct light.
+bool shadow_aa_point(ShadowAaLuxel a, int gx, int gy, out vec3 value) {
+    value = vec3(0.0);
+    vec3 offset = a.step_u * (float(gx) * a.cell) + a.step_v * (float(gy) * a.cell);
+    // Where the point is evaluated: on the luxel's plane, or unfolded onto the neighbour past
+    // a fold (reached over the edge). Written without `continue` and with the two reach legs
+    // evaluated one after the other: the form with `continue` and a short-circuit `||`
+    // dropped reachable folded points on RADV (the 780M) only, where llvmpipe and the CPU
+    // twin kept them; adding any probe code made it disappear (M16, tst_vk_shadow_aa.cpp).
+    vec3 at = a.centre + offset;
+    vec3 at_normal = a.normal;
+    vec3 at_shading = a.shading;
+    bool counts = true;
+    bool folded = false;
+    if (a.entry.z != NO_SHADOW_AA_FOLD) {
+        GpuShadowAaFold fold = folds[a.entry.z];
+        vec3 point = a.position + offset;
+        float past = dot(point - fold.start, fold.outward);
+        float along = dot(point - fold.start, fold.direction);
+        if (past > SHADOW_AA_FOLD_MIN_PAST && along >= -SHADOW_AA_FOLD_MIN_PAST && along <= fold.span + SHADOW_AA_FOLD_MIN_PAST) {
+            folded = true;
+            vec3 foot = point - fold.outward * past;
+            vec3 nb = fold.normal;
+            at = foot + fold.inward * past + nb * NORMAL_OFFSET_EPSILON;
+            at_normal = nb;
+            // The luxel's own shading normal, as for its in-plane points: every fold is a smooth
+            // edge, so its Phong field is continuous across it (turning it by the fold angle
+            // overshot and made steps on smoothed facets).
+            at_shading = a.shading;
+            if (params.node_count != 0u) {
+                vec3 corner = foot + (a.normal + nb) * (NORMAL_OFFSET_EPSILON / (1.0 + dot(a.normal, nb)));
+                bool first = segment_clear(a.origin, corner);
+                bool second = segment_clear(corner, at);
+                counts = first && second;
+            }
+        }
+    }
+    if (!folded && params.node_count != 0u) {
+        counts = segment_clear(a.origin, at);  // behind a wall or inside a corner from the luxel
+    }
+    if (counts) {
+        value = direct_irradiance(a.light_set, a.emitter_set, at, at_normal, at_shading);
+    }
+    return counts;
+}
+
+// The mean over the counted points plus the ambient, written to the luxel (and to its sub-samples).
+void shadow_aa_write(ShadowAaLuxel a, vec3 total, float count) {
+    vec4 result = vec4(total / count + params.ambient.xyz, 0.0);
+    direct[a.index] = result;
+    if (a.from_sub) {
+        // The reconstruction's resolve makes the luxel the mean of its sub-samples again.
+        for (uint k = 0u; k < a.sub_count; ++k) {
+            direct[a.first_sub + k] = result;
+        }
+    }
+}
+
+// Separable tent weight of box point (gx, gy) in {-1, 0, +1}^2: 1.0 centre, 0.5 orthogonal, 0.25 diagonal.
+float shadow_aa_weight(int gx, int gy) {
+    return (1.0 - 0.5 * abs(float(gx))) * (1.0 - 0.5 * abs(float(gy)));
+}
+
+// Box point k (0..7) of a luxel, row by row, the centre skipped: (gx, gy) of the WHOLE mode's loop.
+ivec2 area_point_offset(uint k) {
+    uint cell = k < 4u ? k : k + 1u;
+    return ivec2(int(cell % 3u) - 1, int(cell / 3u) - 1);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (SHADOW_AA_MODE == SHADOW_AA_MODE_POINTS) {
+        // One box point per invocation: SHADOW_AA_BOX_POINTS consecutive lanes are one luxel's points, rays
+        // from one origin to nearby points (a packet; milestone 20 10.7, M28 8.1(a)).
+        if (gid >= params.entry_count * SHADOW_AA_BOX_POINTS) {
+            return;
+        }
+        uint entry_index = params.entry_offset + gid / SHADOW_AA_BOX_POINTS;
+        uint k = gid % SHADOW_AA_BOX_POINTS;
+        ShadowAaLuxel a = shadow_aa_luxel(entry_index);
+        ivec2 g = area_point_offset(k);
+        vec3 value;
+        bool counts = shadow_aa_point(a, g.x, g.y, value);
+        area_points[entry_index * SHADOW_AA_BOX_POINTS + k] = vec4(value, counts ? shadow_aa_weight(g.x, g.y) : 0.0);
+        return;
+    }
+    if (gid >= params.entry_count) {
+        return;
+    }
+    uint entry_index = params.entry_offset + gid;
+    ShadowAaLuxel a = shadow_aa_luxel(entry_index);
+    vec3 total = shadow_aa_centre(a);
+    float count = 1.0;
+    if (SHADOW_AA_MODE == SHADOW_AA_MODE_SUM) {
+        // The POINTS dispatch's values, added in the WHOLE mode's order: the same floats.
+        for (uint k = 0u; k < SHADOW_AA_BOX_POINTS; ++k) {
+            vec4 p = area_points[entry_index * SHADOW_AA_BOX_POINTS + k];
+            if (p.w != 0.0) {
+                total += p.xyz * p.w;
+                count += p.w;
+            }
+        }
+    } else {
+        for (int gy = -1; gy <= 1; ++gy) {
+            for (int gx = -1; gx <= 1; ++gx) {
+                if (gx == 0 && gy == 0) {
+                    continue;
+                }
+                vec3 value;
+                if (shadow_aa_point(a, gx, gy, value)) {
+                    float w = shadow_aa_weight(gx, gy);
+                    total += value * w;
+                    count += w;
+                }
+            }
+        }
+    }
+    shadow_aa_write(a, total, count);
+}
