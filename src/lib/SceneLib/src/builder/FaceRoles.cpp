@@ -90,6 +90,7 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
     out.lightmapped.assign(bsp.faces.size(), 0);
     out.emits.assign(bsp.faces.size(), 0);
     out.occludes_dirt_only.assign(bsp.faces.size(), 0);
+    out.fullbright.assign(bsp.faces.size(), 0);
     out.stats.brush_models = bsp.models.empty() ? 0 : bsp.models.size() - 1;
     const std::vector<std::uint32_t>& models = out.face_model;
     for (std::uint32_t f = 0; f < bsp.faces.size(); ++f) {
@@ -109,7 +110,9 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
             const auto name = bsp::face_texture_name(bsp, f);
             return name && is_hidden_texture(*name);
         }();
-        out.occludes_dirt_only[f] = brush_entity && role == ModelRole::NonOccluding && !translucent && model_illusionary[model] == 0 && !hidden ? 1 : 0;
+        const bool illusionary = model != bsp::kNoModel && model_illusionary[model] != 0;
+        out.occludes_dirt_only[f] = brush_entity && role == ModelRole::NonOccluding && !translucent && !illusionary && !hidden ? 1 : 0;
+        out.fullbright[f] = illusionary && out.lightmapped[f] != 0 ? 1 : 0;
         if (role == ModelRole::Excluded) {
             ++out.stats.excluded_faces;
         } else if (brush_entity) {
