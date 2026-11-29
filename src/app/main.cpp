@@ -77,7 +77,7 @@ struct CliArgs {
 };
 
 #ifndef HLRADC_VERSION_STRING
-#define HLRADC_VERSION_STRING "0.1.0-alpha"
+#define HLRADC_VERSION_STRING "0.1.4-alpha"
 #endif
 
 constexpr std::string_view kVersion = HLRADC_VERSION_STRING;
