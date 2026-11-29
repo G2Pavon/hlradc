@@ -1,5 +1,7 @@
 #include <scene/Texlights.h>
 
+#include <scene/LightUnits.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -16,6 +18,14 @@ bool iequals(std::string_view a, std::string_view b) {
 }
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; }
+
+std::string_view trim(std::string_view text) {
+    std::size_t first = 0;
+    while (first < text.size() && is_space(text[first])) ++first;
+    std::size_t last = text.size();
+    while (last > first && is_space(text[last - 1])) --last;
+    return text.substr(first, last - first);
+}
 
 /// Whitespace-separated tokens of `text`.
 std::vector<std::string_view> tokens(std::string_view text) {
@@ -43,6 +53,18 @@ std::optional<math::Vec3> parse_value(std::span<const std::string_view> numbers)
     if (numbers.size() == 1) return math::Vec3{static_cast<float>(v[0]), static_cast<float>(v[0]), static_cast<float>(v[0])};
     const double scale = numbers.size() == 4 ? v[3] / 255.0 : 1.0;
     return math::Vec3{static_cast<float>(v[0] * scale), static_cast<float>(v[1] * scale), static_cast<float>(v[2] * scale)};
+}
+
+/// `color255` notation: 3 finite, non-negative numbers in 0..255, returned normalized by 1/255.
+std::optional<math::Vec3> parse_color255(std::span<const std::string_view> numbers) {
+    if (numbers.size() != 3) return std::nullopt;
+    double v[3] = {0, 0, 0};
+    for (std::size_t k = 0; k < 3; ++k) {
+        const std::string_view t = numbers[k];
+        const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), v[k]);
+        if (ec != std::errc{} || end != t.data() + t.size() || !std::isfinite(v[k]) || v[k] < 0.0) return std::nullopt;
+    }
+    return math::Vec3{static_cast<float>(v[0] / 255.0), static_cast<float>(v[1] / 255.0), static_cast<float>(v[2] / 255.0)};
 }
 
 }  // namespace
@@ -82,6 +104,41 @@ TexlightTable TexlightTable::parse_rad(std::string_view text, std::string_view s
 
 TexlightTable TexlightTable::from_entities(std::span<const bsp::BspEntity> entities, std::vector<std::string>& warnings) {
     TexlightTable table;
+    for (const bsp::BspEntity& e : entities) {
+        if (e.classname != "light_surface") continue;
+        const auto raw_tex = e.get("_tex");
+        const std::string_view tex = raw_tex ? trim(*raw_tex) : std::string_view{};
+        if (tex.empty()) {
+            warnings.push_back("light_surface: missing '_tex', ignored");
+            continue;
+        }
+        const std::string name(tex);
+        math::Vec3 value{kEmissiveFallbackLmu, kEmissiveFallbackLmu, kEmissiveFallbackLmu};
+        if (const auto raw_light = e.get("_light")) {
+            const std::vector<std::string_view> t = tokens(*raw_light);
+            if (!t.empty()) {
+                const auto parsed = parse_value(t);
+                if (!parsed) {
+                    warnings.push_back("light_surface: bad '_light' value for '" + name + "' \"" + std::string(*raw_light) +
+                                       "\", ignored");
+                    continue;
+                }
+                value = *parsed;
+            }
+        }
+        std::optional<math::Vec3> texcolor_override;
+        if (const auto raw_texcolor = e.get("_texcolor")) {
+            const std::vector<std::string_view> t = tokens(*raw_texcolor);
+            if (!t.empty()) {
+                texcolor_override = parse_color255(t);
+                if (!texcolor_override) {
+                    warnings.push_back("light_surface: bad '_texcolor' value for '" + name + "' \"" + std::string(*raw_texcolor) +
+                                       "\", using texture color");
+                }
+            }
+        }
+        table.add(TexlightEntry{name, value, "light_surface", true, texcolor_override});
+    }
     for (const bsp::BspEntity& e : entities) {
         if (e.classname != "info_texlights") continue;
         std::vector<std::pair<std::string_view, std::string_view>> keys(e.keyvalues.begin(), e.keyvalues.end());

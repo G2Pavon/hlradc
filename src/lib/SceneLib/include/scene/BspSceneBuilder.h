@@ -48,7 +48,7 @@ struct SceneBuild {
 
 struct SceneBuildOptions {
     /// Texture lights from outside the map (`.rad` files), used for textures the map's own
-    /// `info_texlights` entities do not list.
+    /// `light_surface` and `info_texlights` entities do not list.
     TexlightTable texlights;
     /// EMISSIVE_* textures without a texture-light entry emit kEmissiveFallbackLmu. false turns the
     /// fallback off (as in the reference compiler, which has none): for apples-to-apples comparisons.
@@ -109,12 +109,12 @@ struct SceneBuildOptions {
 ///    indexes `luxels`).
 ///  * `lights` / `ambient` / `sky_radiance`: from the entity lump (see BspEntityTranslator).
 ///  * `emitters`: texture lights (scene/Texlights.h). A face emits if its texture has an entry in
-///    the map's `info_texlights` entities or, failing that, in `options.texlights`; else, if its
-///    name starts with EMISSIVE_ (case-insensitive), with kEmissiveFallbackLmu on every channel (one
-///    summary warning per map). A value V (lmu) gives radiance PhotometricPolicy::emission_radiance
-///    (VHLT: lmu_to_linear(V * reflectivity) / pi with the surface's albedo; Modern:
-///    lmu_to_linear(V) / pi) and `own_lightmap_value` lmu_to_linear(V) (LightUnits.h). Sky faces
-///    never emit.
+///    the map's `light_surface` or `info_texlights` entities or, failing that, in `options.texlights`;
+///    else, if its name starts with EMISSIVE_ (case-insensitive), with kEmissiveFallbackLmu on every
+///    channel (one summary warning per map). A value V (lmu) gives radiance
+///    PhotometricPolicy::emission_radiance (VHLT: lmu_to_linear(V * reflectivity) / pi with the
+///    surface's albedo; Modern: lmu_to_linear(V) / pi, or lmu_to_linear(V * reflectivity) / pi for
+///    `light_surface`) and `own_lightmap_value` lmu_to_linear(V) (LightUnits.h). Sky faces never emit.
 ///  * `profile`: options.profile, else the worldspawn's `_photometric_profile`, else VhltEmulation.
 ///  * `LuxelSample::valid` (per luxel, every lightmapped face): false when the trace origin is in
 ///    solid or sky contents of the world's BSP tree (bsp::point_contents: a lattice point inside an

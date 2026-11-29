@@ -5,7 +5,24 @@
 
 #include <bsp/FaceGeometry.h>
 
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
 namespace hlradc::scene::builder {
+namespace {
+
+math::Vec3 reflectivity_from_color(const math::Vec3& color, const PhotometricPolicy& policy) noexcept {
+    const auto transfer = [&](float c) noexcept {
+        const double v = std::max(0.0, static_cast<double>(c));
+        const double linear =
+            policy.srgb_albedo ? bsp::srgb_to_linear(v) : std::pow(v, static_cast<double>(policy.reflectivity_gamma));
+        return static_cast<float>(linear * static_cast<double>(policy.reflectivity_scale));
+    };
+    return math::Vec3{transfer(color.x), transfer(color.y), transfer(color.z)};
+}
+
+}  // namespace
 
 Occluders build_occluders(const FacePolygons& face_polygons, std::span<const SceneFace> faces,
                           std::span<const std::uint8_t> occludes) {
@@ -39,14 +56,22 @@ Emitters collect_emitters(const bsp::BspFile& bsp, const FacePolygons& face_poly
         if (!name) continue;
         // A texture-light entry, else the EMISSIVE_* fallback.
         math::Vec3 value{};
+        bool use_texture_color = false;
+        std::optional<math::Vec3> texture_color_override;
         if (const TexlightEntry* entry = texlights.find(*name)) {
             value = entry->value;
+            use_texture_color = entry->use_texture_color;
+            texture_color_override = entry->texture_color_override;
         } else if (fallback && is_emissive_fallback_texture(*name)) {
             value = math::Vec3{kEmissiveFallbackLmu, kEmissiveFallbackLmu, kEmissiveFallbackLmu};
             ++out.fallback_faces;
         }
         if (value.x + value.y + value.z > 0.0f) {
-            const math::Vec3 radiance = policy.emission_radiance(value, faces[f].albedo);
+            const math::Vec3 reflectivity =
+                texture_color_override ? reflectivity_from_color(*texture_color_override, policy) : faces[f].albedo;
+            const math::Vec3 emitted_value =
+                use_texture_color && !policy.emission_times_reflectivity ? value * reflectivity : value;
+            const math::Vec3 radiance = policy.emission_radiance(emitted_value, reflectivity);
             const math::Vec3 lightmap{lmu_to_linear(value.x), lmu_to_linear(value.y), lmu_to_linear(value.z)};
             const FaceTriangles range = f < occluders.face_triangles.size() ? occluders.face_triangles[f] : FaceTriangles{};
             Emitter e{f, range.occludes() ? range.first : 0u, range.occludes() ? range.count : 0u, radiance, lightmap};

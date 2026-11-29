@@ -24,8 +24,9 @@ namespace hlradc::scene::builder {
                                                  std::optional<PhotometricProfile> requested,
                                                  std::vector<std::string>& warnings);
 
-/// The texture-light table of a map: its `info_texlights` entities first, then `external` (`.rad`
-/// files) for the names they do not list. Malformed entity values append warnings.
+/// The texture-light table of a map: its `light_surface` and `info_texlights` entities first,
+/// then `external` (`.rad` files) for the names they do not list. Malformed entity values append
+/// warnings.
 [[nodiscard]] TexlightTable scene_texlights(std::span<const bsp::BspEntity> entities, const TexlightTable& external,
                                             std::vector<std::string>& warnings);
 

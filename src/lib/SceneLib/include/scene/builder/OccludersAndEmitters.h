@@ -54,9 +54,11 @@ struct Emitters {
 /// part of a translucent entity; empty = every face) that is not sky, has a polygon in `face_polygons` and
 /// whose texture has an entry in `texlights`, else (when `fallback` is on) whose name is EMISSIVE_*
 /// (kEmissiveFallbackLmu per channel), with a positive value V (lmu). Radiance =
-/// policy.emission_radiance(V, the face's albedo), own_lightmap_value = lmu_to_linear(V); the polygon
-/// is the face's (where it is drawn), appended to `vertices`; the occluder range is the face's
-/// triangles, empty when it does not occlude (emitters are direct light: they need no BVH entry).
+/// policy.emission_radiance(V, reflectivity) (where `light_surface` entries always tint radiance by
+/// reflectivity, using `_texcolor` when given or the face's albedo otherwise), own_lightmap_value =
+/// lmu_to_linear(V); the polygon is the face's (where it is drawn), appended to `vertices`; the
+/// occluder range is the face's triangles, empty when it does not occlude (emitters are direct
+/// light: they need no BVH entry).
 [[nodiscard]] Emitters collect_emitters(const bsp::BspFile& bsp, const FacePolygons& face_polygons, const Occluders& occluders,
                                         std::span<const std::uint8_t> emits, const TexlightTable& texlights, bool fallback,
                                         std::span<const SceneFace> faces, const PhotometricPolicy& policy);
