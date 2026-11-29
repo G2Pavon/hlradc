@@ -1,6 +1,7 @@
 // hlradc: offline lightmap baker for GoldSrc BSP v30 maps using surface Radiance
 // Cascades on Vulkan compute. The CLI is intentionally minimal:
 //     hlradc [-profile modern_physical | vhlt_emulation]
+//            [-sky-brightness <0..2>]
 //            [-ao off | low | high | dirt [-ao-strength <0..4>] [-ao-distance <units>] [-ao-gain <g>]]
 //            [-edge off | concave | all [-edge-strength <0..4>] [-edge-distance <units>]] [--] <input.bsp> [output.bsp]
 // One quality, every default (lighting/Presets.h; -final is accepted and changes nothing). The photometric profile
@@ -71,6 +72,8 @@ struct CliArgs {
     hlradc::scene::EdgeAoSettings edge_ao{hlradc::lighting::kDefaultEdgeAo};
     /// -profile modern_physical | vhlt_emulation; unset lets worldspawn decide, else vhlt_emulation.
     std::optional<hlradc::scene::PhotometricProfile> profile;
+    /// -sky-brightness <0..2>: linear brightness multiplier for light_environment (default 1.0).
+    float sky_brightness{1.0f};
 };
 
 #ifndef HLRADC_VERSION_STRING
@@ -87,6 +90,7 @@ void print_banner(std::ostream& os) {
 void print_usage(std::ostream& os) {
     os << "\nUsage:\n"
           "  hlradc [-profile modern_physical | vhlt_emulation]\n"
+          "         [-sky-brightness <0..2>]\n"
           "         [-ao off | low | high | dirt [-ao-strength <0..4>] [-ao-distance <units>] [-ao-gain <g>]]\n"
           "         [-edge off | concave | all [-edge-strength <0..4>] [-edge-distance <units>]]\n"
           "         [--] <input.bsp> [output.bsp]\n"
@@ -102,6 +106,9 @@ void print_usage(std::ostream& os) {
           "               default: vhlt_emulation, legacy VHLT v34 light scaling and\n"
           "               curves; modern_physical is linear radiometry with exact sRGB\n"
           "               albedo and C1 highlight shoulder, for physical light values).\n"
+          "  -sky-brightness\n"
+          "               Linear brightness multiplier for light_environment (sun, sky\n"
+          "               dome and _ambient), from 0 to 2 (default 1.0; 0 turns it off).\n"
           "  -ao off|low|high|dirt\n"
           "               Bake ambient occlusion: darken corners and creases. A stylistic\n"
           "               choice, not physical lighting (the baked light no longer\n"
@@ -307,6 +314,18 @@ std::expected<CliArgs, int> parse_args(int argc, char** argv) {
                     state.args.profile = *p;
                 }
             }
+        } else if (arg == "-sky-brightness") {
+            if (i + 1 >= argc) {
+                parsed = std::unexpected("-sky-brightness needs a number from 0 to 2");
+            } else {
+                const std::string_view value{argv[++i]};
+                const std::optional<float> number = parse_number(value);
+                if (!number || !hlradc::scene::sky_brightness_valid(*number)) {
+                    parsed = std::unexpected("-sky-brightness takes a number from 0 to 2, not '" + std::string(value) + "'");
+                } else {
+                    state.args.sky_brightness = *number;
+                }
+            }
         } else if (arg == "-ao" || arg == "-ao-strength" || arg == "-ao-distance" || arg == "-ao-gain") {
             parsed = parse_ao_option(arg, argc, argv, i, state);
         } else if (arg == "-edge" || arg == "-edge-strength" || arg == "-edge-distance") {
@@ -362,6 +381,10 @@ std::unique_ptr<hlradc::baker::VkBaker> start_baker(const CliArgs& args) {
 }
 
 void print_options(const CliArgs& args) {
+    if (args.sky_brightness != 1.0f) {
+        std::cout << "  sky brightness: " << std::fixed << std::setprecision(2) << args.sky_brightness << "x\n";
+        std::cout.unsetf(std::ios_base::floatfield);
+    }
     if (args.ao.on()) {
         std::cout << "  ambient occlusion: " << hlradc::lighting::ao_mode_name(args.ao.mode) << ", strength " << std::fixed
                   << std::setprecision(2) << args.ao.strength;
@@ -387,6 +410,7 @@ hlradc::scene::SceneBuildOptions scene_options(const CliArgs& args, const hlradc
     hlradc::scene::SceneBuildOptions options;
     options.edge_ao = composed.edge_ao;
     options.profile = args.profile;
+    options.sky_brightness = args.sky_brightness;
     options.texlights.merge_under(rad_texlights);
     return options;
 }

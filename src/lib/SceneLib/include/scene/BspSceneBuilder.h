@@ -46,6 +46,14 @@ struct SceneBuild {
     SceneBuildStats stats;  ///< The build's stage times.
 };
 
+/// Maximum value accepted for SceneBuildOptions::sky_brightness / CLI `-sky-brightness`.
+inline constexpr float kMaxSkyBrightness = 2.0f;
+
+/// True when `scale` is a valid `light_environment` brightness multiplier ([0, kMaxSkyBrightness]; NaN is outside).
+[[nodiscard]] constexpr bool sky_brightness_valid(float scale) noexcept {
+    return scale >= 0.0f && scale <= kMaxSkyBrightness;
+}
+
 struct SceneBuildOptions {
     /// Texture lights from outside the map (`.rad` files), used for textures the map's own
     /// `light_surface` and `info_texlights` entities do not list.
@@ -90,6 +98,10 @@ struct SceneBuildOptions {
     /// Edge ambient occlusion (scene/EdgeAo.h, milestone 31.2): off by default (every byte as without it); the CLI's
     /// -edge concave | all, -edge-strength, -edge-distance.
     EdgeAoSettings edge_ao{};
+    /// Linear brightness multiplier applied to every `light_environment` contribution (sun directional light, sky dome
+    /// radiance, and `_ambient`), in [0, kMaxSkyBrightness] (default 1.0: unchanged; 0 turns it off; the CLI's
+    /// `-sky-brightness`).
+    float sky_brightness{1.0f};
 };
 
 /// Assembles the baker-facing BakeScene from a parsed BSP. The work is done by the stages of

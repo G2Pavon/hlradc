@@ -38,6 +38,7 @@
 #include <numbers>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace hlradc::scene {
 namespace {
@@ -112,6 +113,18 @@ std::vector<std::string> read_entities(std::span<const bsp::BspEntity> entities,
     result.scene.profile = builder::resolve_profile(entities, options.profile, result.warnings);
     BakeScene& scene = result.scene;
     auto lights = BspEntityTranslator::extract_lights(entities, photometric_policy(scene.profile));
+    if (options.sky_brightness != 1.0f) {
+        const float scale = options.sky_brightness;
+        lights.ambient *= scale;
+        lights.sky_radiance *= scale;
+        if (scale == 0.0f) {
+            std::erase_if(lights.lights, [](const LightSource& l) { return l.type == LightType::Directional; });
+        } else {
+            for (LightSource& l : lights.lights) {
+                if (l.type == LightType::Directional) l.intensity *= scale;
+            }
+        }
+    }
     scene.lights = std::move(lights.lights);
     scene.ambient = lights.ambient;
     scene.sky_radiance = lights.sky_radiance;
@@ -223,6 +236,9 @@ std::expected<void, bsp::BspError> build_fit(const SceneBuildOptions& options, c
 
 std::expected<SceneBuild, bsp::BspError> build_scene(const bsp::BspFile& bsp, const SceneBuildOptions& options) {
     if (std::string why = validate(options.edge_ao); !why.empty()) return std::unexpected(bsp::BspError{bsp::BspErrorCode::InvalidParameter, why});
+    if (!sky_brightness_valid(options.sky_brightness)) {
+        return std::unexpected(bsp::BspError{bsp::BspErrorCode::InvalidParameter, "sky brightness must be from 0 to 2"});
+    }
     SceneBuild result;
     BakeScene& scene = result.scene;
     StageClock clock(result.stats.stages);
