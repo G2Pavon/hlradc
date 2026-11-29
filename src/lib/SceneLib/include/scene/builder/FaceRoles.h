@@ -86,9 +86,6 @@ struct FaceRoles {
     /// of an opaque brush entity (not drawn translucently, not func_illusionary) without the zhlt_lightflags opt-in.
     /// Hidden (*_HIDDEN) faces never do. Shadows keep `occludes`.
     std::vector<std::uint8_t> occludes_dirt_only;
-    /// Per face: 1 if its stored lightmap is forced fullbright (255, 255, 255 on style 0, unlit on
-    /// other styles): every drawn face of a `func_illusionary`, regardless of `rendermode`.
-    std::vector<std::uint8_t> fullbright;
     BrushEntityStats stats;
 };
 

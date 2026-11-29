@@ -149,9 +149,6 @@ std::expected<void, bsp::BspError> build_lightmaps(const bsp::BspFile& bsp, cons
     auto faces = builder::build_scene_faces(bsp, *charts, photometric_policy(scene.profile), result.warnings);
     if (!faces) return std::unexpected(std::move(faces.error()));
     scene.faces = std::move(*faces);
-    for (std::size_t f = 0; f < scene.faces.size() && f < roles.fullbright.size(); ++f) {
-        if (roles.fullbright[f] != 0) scene.faces[f].fullbright = true;
-    }
     clock.next("scene: luxels");
     auto luxels = builder::place_luxels(reconstructor, *extraction, *charts, scene.faces, offsets);
     if (!luxels) return std::unexpected(std::move(luxels.error()));

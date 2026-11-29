@@ -164,16 +164,6 @@ std::expected<std::vector<BspLightingWriter::EncodedLayer>, bsp::BspError> BspLi
     std::vector<EncodedLayer> encoded;
     encoded.reserve(layers.size());
     for (const StyleResult& layer : layers) encoded.push_back({layer.style, encode_layer(layer.result->irradiance, *encoder)});
-    for (const SceneFace& face : scene.faces) {
-        if (!face.fullbright || !face.has_lightmap()) continue;
-        const std::size_t count = static_cast<std::size_t>(face.width) * static_cast<std::size_t>(face.height);
-        for (EncodedLayer& layer : encoded) {
-            const bsp::Rgb8 fill = layer.style == 0 ? bsp::Rgb8{255, 255, 255} : bsp::Rgb8{0, 0, 0};
-            for (std::size_t k = 0; k < count && face.first_luxel + k < layer.texels.size(); ++k) {
-                layer.texels[face.first_luxel + k] = fill;
-            }
-        }
-    }
     return encoded;
 }
 

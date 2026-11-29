@@ -29,7 +29,6 @@ struct SceneFace {
     float lightmap_offset_v{0.0f};
     math::Vec3 normal{0.0f, 0.0f, 1.0f};  ///< Unit normal of the front (lit) side.
     math::Vec3 albedo{};                  ///< Diffuse reflectance, linear RGB in [0, 1] (see LightUnits.h).
-    bool fullbright{false};               ///< Written as fullbright (255, 255, 255 on style 0 only): func_illusionary.
 
     [[nodiscard]] constexpr bool has_lightmap() const noexcept { return width > 0 && height > 0; }
 
