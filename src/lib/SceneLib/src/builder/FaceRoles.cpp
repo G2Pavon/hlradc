@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 
 namespace hlradc::scene::builder {
 namespace {
@@ -64,8 +65,21 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
     std::vector<math::Vec3> model_origin(bsp.models.size());
     std::vector<std::uint8_t> model_translucent(bsp.models.size(), 0);
     std::vector<std::uint8_t> model_illusionary(bsp.models.size(), 0);
+    std::vector<float> model_minlight(bsp.models.size(), 0.0f);
+    const auto parse_minlight = [](const bsp::BspEntity& entity) noexcept -> float {
+        const float raw = entity.get_float("_minlight", 0.0f);
+        // VHLT FinalLightFace: `minlight = FloatForKey(ent, "_minlight") * 128`, applied after `* 2` lightscale
+        // before dividing by 256 for the gamma curve -> `_minlight * 0.5` in hlradc's linear units.
+        return std::isfinite(raw) && raw > 0.0f ? raw * 0.5f : 0.0f;
+    };
+    bool have_world_minlight = false;
     if (!model_role.empty()) model_role[0] = static_cast<std::uint8_t>(ModelRole::Occluding);
     for (const bsp::BspEntity& e : entities) {
+        if (!have_world_minlight && !model_minlight.empty() && iequals(e.classname, "worldspawn")) {
+            model_minlight[0] = parse_minlight(e);
+            have_world_minlight = true;
+            continue;
+        }
         const auto value = e.get("model");
         const auto model = value ? bsp::parse_model_reference(*value) : std::nullopt;
         if (!model || *model == 0 || *model >= model_role.size() || model_role[*model] != kUnreferenced) continue;
@@ -74,6 +88,7 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
         model_translucent[*model] =
             is_translucent_render(static_cast<int>(e.get_float("rendermode", 0.0f)), e.get_float("renderamt", 0.0f)) ? 1 : 0;
         model_illusionary[*model] = iequals(e.classname, "func_illusionary") ? 1 : 0;
+        model_minlight[*model] = parse_minlight(e);
     }
     std::size_t unreferenced = 0;
     for (std::size_t m = 1; m < model_role.size(); ++m) {
@@ -90,6 +105,7 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
     out.lightmapped.assign(bsp.faces.size(), 0);
     out.emits.assign(bsp.faces.size(), 0);
     out.occludes_dirt_only.assign(bsp.faces.size(), 0);
+    out.minlight.assign(bsp.faces.size(), 0.0f);
     out.stats.brush_models = bsp.models.empty() ? 0 : bsp.models.size() - 1;
     const std::vector<std::uint32_t>& models = out.face_model;
     for (std::uint32_t f = 0; f < bsp.faces.size(); ++f) {
@@ -110,6 +126,7 @@ FaceRoles face_roles(const bsp::BspFile& bsp, std::span<const bsp::BspEntity> en
             return name && is_hidden_texture(*name);
         }();
         out.occludes_dirt_only[f] = brush_entity && role == ModelRole::NonOccluding && !translucent && model_illusionary[model] == 0 && !hidden ? 1 : 0;
+        out.minlight[f] = model != bsp::kNoModel && out.lightmapped[f] != 0 ? model_minlight[model] : 0.0f;
         if (role == ModelRole::Excluded) {
             ++out.stats.excluded_faces;
         } else if (brush_entity) {

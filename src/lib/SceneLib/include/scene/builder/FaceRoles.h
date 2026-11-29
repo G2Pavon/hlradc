@@ -86,6 +86,9 @@ struct FaceRoles {
     /// of an opaque brush entity (not drawn translucently, not func_illusionary) without the zhlt_lightflags opt-in.
     /// Hidden (*_HIDDEN) faces never do. Shadows keep `occludes`.
     std::vector<std::uint8_t> occludes_dirt_only;
+    /// Per face: minimum linear irradiance floor from the owning entity's `_minlight` key
+    /// (VHLT FinalLightFace: `_minlight * 128` after `* 2` lightscale, so `_minlight * 0.5` in linear units).
+    std::vector<float> minlight;
     BrushEntityStats stats;
 };
 

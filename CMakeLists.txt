@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(hlradc
-    VERSION 0.1.0
+    VERSION 0.1.5
     DESCRIPTION "Offline lightmap baker for GoldSrc BSP v30 using surface Radiance Cascades on Vulkan compute"
     LANGUAGES CXX)
 

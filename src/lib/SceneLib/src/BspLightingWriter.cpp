@@ -164,6 +164,28 @@ std::expected<std::vector<BspLightingWriter::EncodedLayer>, bsp::BspError> BspLi
     std::vector<EncodedLayer> encoded;
     encoded.reserve(layers.size());
     for (const StyleResult& layer : layers) encoded.push_back({layer.style, encode_layer(layer.result->irradiance, *encoder)});
+    // Entity `_minlight` (VHLT FinalLightFace): floor style 0 to at least `face.minlight` per channel before encoding,
+    // and only keep the portion of any additional style that rises above that floor.
+    for (const SceneFace& face : scene.faces) {
+        if (!(face.minlight > 0.0f) || !face.has_lightmap()) continue;
+        const std::size_t count = static_cast<std::size_t>(face.width) * static_cast<std::size_t>(face.height);
+        const float m = face.minlight;
+        const std::span<const math::Vec3> base = layers[0].result->irradiance;
+        for (std::size_t k = 0; k < count && face.first_luxel + k < base.size(); ++k) {
+            const std::size_t idx = face.first_luxel + k;
+            const math::Vec3 l0{std::max(0.0f, base[idx].x), std::max(0.0f, base[idx].y), std::max(0.0f, base[idx].z)};
+            const math::Vec3 f0{std::max(l0.x, m), std::max(l0.y, m), std::max(l0.z, m)};
+            encoded[0].texels[idx] = encoder->encode(f0);
+            for (std::size_t s = 1; s < layers.size(); ++s) {
+                const math::Vec3& raw = layers[s].result->irradiance[idx];
+                const math::Vec3 lk{std::max(0.0f, raw.x), std::max(0.0f, raw.y), std::max(0.0f, raw.z)};
+                const math::Vec3 excess{std::max(l0.x + lk.x, m) - f0.x,
+                                        std::max(l0.y + lk.y, m) - f0.y,
+                                        std::max(l0.z + lk.z, m) - f0.z};
+                encoded[s].texels[idx] = encoder->encode(excess);
+            }
+        }
+    }
     return encoded;
 }
 

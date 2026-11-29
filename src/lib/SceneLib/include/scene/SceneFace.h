@@ -29,6 +29,7 @@ struct SceneFace {
     float lightmap_offset_v{0.0f};
     math::Vec3 normal{0.0f, 0.0f, 1.0f};  ///< Unit normal of the front (lit) side.
     math::Vec3 albedo{};                  ///< Diffuse reflectance, linear RGB in [0, 1] (see LightUnits.h).
+    float minlight{0.0f};                 ///< Minimum linear irradiance floor from entity `_minlight` (`_minlight * 0.5`).
 
     [[nodiscard]] constexpr bool has_lightmap() const noexcept { return width > 0 && height > 0; }
 
