@@ -105,9 +105,11 @@ TexlightTable TexlightTable::parse_rad(std::string_view text, std::string_view s
 TexlightTable TexlightTable::from_entities(std::span<const bsp::BspEntity> entities, std::vector<std::string>& warnings) {
     TexlightTable table;
     for (const bsp::BspEntity& e : entities) {
-        if (e.classname != "light_surface") continue;
         const auto raw_tex = e.get("_tex");
         const std::string_view tex = raw_tex ? trim(*raw_tex) : std::string_view{};
+        const bool is_light_surface = e.classname == "light_surface";
+        const bool is_converted = e.classname != "info_texlights" && !tex.empty();
+        if (!is_light_surface && !is_converted) continue;
         if (tex.empty()) {
             warnings.push_back("light_surface: missing '_tex', ignored");
             continue;

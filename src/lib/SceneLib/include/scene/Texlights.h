@@ -45,10 +45,11 @@ public:
     [[nodiscard]] static TexlightTable parse_rad(std::string_view text, std::string_view source,
                                                  std::vector<std::string>& warnings);
 
-    /// Texture lights from map entities: `light_surface` entities (`_tex`, optional `_light`
-    /// defaulting to kEmissiveFallbackLmu, optional `_texcolor`), then every key of every
-    /// `info_texlights` entity except `classname` and `origin`, in entity order. Malformed values
-    /// are skipped with a warning, as in VHLT.
+    /// Texture lights from map entities: `light_surface` entities (including ones whose classname
+    /// was rewritten via `convertto`, e.g. `light`, which still carry a non-empty `_tex`; with
+    /// optional `_light` defaulting to kEmissiveFallbackLmu and optional `_texcolor`), then every
+    /// key of every `info_texlights` entity except `classname` and `origin`, in entity order.
+    /// Malformed values are skipped with a warning, as in VHLT.
     [[nodiscard]] static TexlightTable from_entities(std::span<const bsp::BspEntity> entities,
                                                      std::vector<std::string>& warnings);
 

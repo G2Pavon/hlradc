@@ -169,6 +169,12 @@ EntityLights BspEntityTranslator::extract_lights(std::span<const BspEntity> enti
         // `_fake` (VHLT v16+): a light_environment for the engine's model lighting only (sv_skycolor / sv_skyvec), never
         // compiled into the lightmaps.
         if (environment && e.get_float("_fake") != 0.0f) continue;
+        // A `light_surface` converted via `convertto` (default `light`) keeps `_tex`: it is a
+        // texture light (TexlightTable::from_entities), not a point/spot light.
+        if (const auto tex = e.get("_tex");
+            tex && std::ranges::any_of(*tex, [](char c) { return !std::isspace(static_cast<unsigned char>(c)); })) {
+            continue;
+        }
 
         const auto origin = e.get_vec3("origin");
         if (!origin) {
